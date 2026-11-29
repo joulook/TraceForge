@@ -1247,7 +1247,11 @@ pub struct JoinReport {
     pub(crate) uncovered_total: Option<u128>,
     /// `B` (MEAS-1 K3): the specification's read + inserts, the `covers`
     /// loop, the whole call, in milliseconds; the two files' line counts; the
-    /// shape counters over the implementation's lines.
+    /// shape counters over the implementation's lines. `CJ-MEM` (a): when the
+    /// join is given the pairing check's reading (`conf_join_pre` with a
+    /// `PreRead`), `index_ms` is the inserts only and `join_ms` holds neither
+    /// file's read (both were read inside the pairing check, which `wall_ms`
+    /// still includes).
     pub(crate) index_ms: u128,
     pub(crate) lookup_ms: u128,
     pub(crate) join_ms: u128,
@@ -1945,41 +1949,219 @@ pub(crate) struct ReadFile {
     pub(crate) ns: Vec<Option<u64>>,
 }
 
+/// `CJ-MEM` (a): the two files of a join as the pairing check read them
+/// ([`crate::conformance::check_pairing_keep`]), handed to the join so that it
+/// does not read them again.
+pub struct PreRead {
+    pub(crate) spec: ReadFile,
+    pub(crate) imp: ReadFile,
+}
+
 /// One line of a sorted file: its number, its normal form, its summary and
 /// its `n`.
 type ReadLine = (usize, String, CompactSummary, Option<u64>);
 
 pub(crate) fn read_file(path: &Path) -> Result<ReadFile, JoinError> {
+    let raw = FileLines::open(path).map_err(|e| JoinError(format!("{}: {e}", path.display())))?;
+    read_lines(path, raw)
+}
+
+/// [`read_file`]'s body over any reader (`path` names the file in refusals).
+/// `CJ-MEM` (b): the file is read a line at a time, not whole. A read error or
+/// invalid UTF-8 anywhere in the file still refuses it before any line's own
+/// refusal, as `read_to_string` did: on a line's refusal the rest of the file is
+/// read through first (`FileLines::rest_error`).
+pub(crate) fn read_lines<R: std::io::BufRead>(
+    path: &Path,
+    mut raw: FileLines<R>,
+) -> Result<ReadFile, JoinError> {
     let at = |line: Option<usize>, what: String| {
         JoinError(match line {
             Some(n) => format!("{}: line {n}: {what}", path.display()),
             None => format!("{}: {what}", path.display()),
         })
     };
-    let text = fs::read_to_string(path).map_err(|e| at(None, e.to_string()))?;
-    let mut raw = text.lines();
-    let first = raw
-        .next()
-        .ok_or_else(|| at(None, "the file is empty".to_string()))?;
-    let head = header_of(first).map_err(|e| at(Some(1), e))?;
+    let first = match raw.next_line() {
+        Err(e) => return Err(at(None, e)),
+        Ok(None) => return Err(at(None, "the file is empty".to_string())),
+        Ok(Some(l)) => l,
+    };
+    let refuse = |raw: &mut FileLines<R>, e: JoinError| -> JoinError {
+        match raw.rest_error() {
+            Some(io) => at(None, io),
+            None => e,
+        }
+    };
+    let head = match header_of(&first) {
+        Ok(h) => h,
+        Err(e) => return Err(refuse(&mut raw, at(Some(1), e))),
+    };
     let names = sorted_names(&head.visible);
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut lines = Vec::new();
+    let mut seen = SeenKeys::default();
+    let mut lines: Vec<(usize, String, CompactSummary)> = Vec::new();
     let mut ns = Vec::new();
-    for (i, l) in raw.enumerate() {
-        let number = i + 2;
-        let (key, summary, n) = parse_line_n(l, &names).map_err(|e| at(Some(number), e))?;
-        if let Some(earlier) = seen.insert(key.clone(), number) {
+    let mut number = 1;
+    loop {
+        let l = match raw.next_line() {
+            Err(e) => return Err(at(None, e)),
+            Ok(None) => break,
+            Ok(Some(l)) => l,
+        };
+        number += 1;
+        let (mut key, summary, n) = match parse_line_n(&l, &names) {
+            Ok(x) => x,
+            Err(e) => return Err(refuse(&mut raw, at(Some(number), e))),
+        };
+        // `CJ-MEM` (e): the key at its length (the normal form is built by pushes).
+        key.shrink_to_fit();
+        // `CJ-MEM` (c): the duplicate check holds no second copy of the key.
+        if let Some(earlier) = seen.check(&key, |i| (lines[i].0, lines[i].1.as_str())) {
             // As the pairing check and JMC's reader print it (C6).
-            return Err(JoinError(format!(
-                "{}: line {number} repeats line {earlier}",
-                path.display()
-            )));
+            return Err(refuse(
+                &mut raw,
+                JoinError(format!("{}: line {number} repeats line {earlier}", path.display())),
+            ));
+        }
+        if !seen.add_indexed(&key, lines.len()) {
+            // Another key holds this hash: this one is kept here too (rare).
+            seen.add_owned(key.clone(), number);
         }
         lines.push((number, key, summary));
         ns.push(n);
     }
     Ok(ReadFile { head, lines, ns })
+}
+
+/// `CJ-MEM` (b): a summary file's lines, split as `str::lines` splits them (at
+/// `\n`, a `\r` before it dropped), refused as `read_to_string` refuses the
+/// whole file: a read error anywhere wins over invalid UTF-8 anywhere, which
+/// wins over every line's own refusal. `R` is the file's reader (tests inject
+/// one).
+pub(crate) struct FileLines<R = std::io::BufReader<fs::File>> {
+    reader: R,
+    buf: Vec<u8>,
+}
+
+/// A line that could not be read: a read error (its text) or invalid UTF-8.
+enum LineError {
+    Read(String),
+    Utf8,
+}
+
+impl FileLines {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+        let f = fs::File::open(path).map_err(|e| e.to_string())?;
+        Ok(Self::from_reader(std::io::BufReader::new(f)))
+    }
+}
+
+impl<R: std::io::BufRead> FileLines<R> {
+    pub(crate) fn from_reader(reader: R) -> Self {
+        Self { reader, buf: Vec::new() }
+    }
+
+    fn raw_line(&mut self) -> Result<Option<String>, LineError> {
+        self.buf.clear();
+        let n = self
+            .reader
+            .read_until(b'\n', &mut self.buf)
+            .map_err(|e| LineError::Read(e.to_string()))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if self.buf.last() == Some(&b'\n') {
+            self.buf.pop();
+            if self.buf.last() == Some(&b'\r') {
+                self.buf.pop();
+            }
+        }
+        match std::str::from_utf8(&self.buf) {
+            Ok(t) => Ok(Some(t.to_owned())),
+            Err(_) => Err(LineError::Utf8),
+        }
+    }
+
+    /// The next line, `Ok(None)` at the end; `Err` is the text
+    /// `read_to_string` gives for the file (on invalid UTF-8 the rest is read
+    /// first: a later read error is the file's refusal).
+    pub(crate) fn next_line(&mut self) -> Result<Option<String>, String> {
+        match self.raw_line() {
+            Ok(l) => Ok(l),
+            Err(LineError::Read(e)) => Err(e),
+            Err(LineError::Utf8) => Err(self.rest_error().unwrap_or_else(utf8_refusal)),
+        }
+    }
+
+    /// After a line's refusal (or invalid UTF-8): the error `read_to_string`
+    /// would have given first, if the rest of the file has one: a read error,
+    /// else invalid UTF-8.
+    pub(crate) fn rest_error(&mut self) -> Option<String> {
+        let mut utf8 = false;
+        loop {
+            match self.raw_line() {
+                Ok(Some(_)) => {}
+                Ok(None) => return utf8.then(utf8_refusal),
+                Err(LineError::Read(e)) => return Some(e),
+                Err(LineError::Utf8) => utf8 = true,
+            }
+        }
+    }
+}
+
+/// `read_to_string`'s text for a file that is not UTF-8.
+fn utf8_refusal() -> String {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8").to_string()
+}
+
+/// `CJ-MEM` (c): the keys seen so far, for the duplicate check, without a
+/// second copy of keys the caller keeps itself. A key is found by its hash and
+/// compared in full; a key the caller does not keep, or one whose hash an
+/// earlier, different key already holds, is stored here (`own`).
+#[derive(Default)]
+pub(crate) struct SeenKeys {
+    by_hash: HashMap<u64, usize>,
+    own: HashMap<String, usize>,
+}
+
+impl SeenKeys {
+    fn hash(key: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    /// The line number of an earlier line with `key`; `kept(i)` is the
+    /// caller's `i`-th kept key and its line number.
+    pub(crate) fn check<'a>(
+        &self,
+        key: &str,
+        kept: impl Fn(usize) -> (usize, &'a str),
+    ) -> Option<usize> {
+        if let Some(&i) = self.by_hash.get(&Self::hash(key)) {
+            let (number, k) = kept(i);
+            if k == key {
+                return Some(number);
+            }
+        }
+        self.own.get(key).copied()
+    }
+
+    /// `key` (not seen before) kept by the caller at index `i`.
+    pub(crate) fn add_indexed(&mut self, key: &str, i: usize) -> bool {
+        match self.by_hash.entry(Self::hash(key)) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(i);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    /// `key` (not seen before) not kept by the caller, first on line `number`.
+    pub(crate) fn add_owned(&mut self, key: String, number: usize) {
+        self.own.insert(key, number);
+    }
 }
 
 /// `conf-join spec.jsonl impl.jsonl` (J3-3): the specification's lines into a
@@ -1995,7 +2177,7 @@ pub fn conf_join(spec: &Path, imp: &Path) -> Result<JoinReport, JoinError> {
 /// false alarm, unresolved) under the state budget `budget` per line. The
 /// verdict and the exit code are [`conf_join`]'s.
 pub fn conf_join_decide(spec: &Path, imp: &Path, budget: u64) -> Result<JoinReport, JoinError> {
-    conf_join_inner(spec, imp, JoinSeams::default(), Some(budget))
+    conf_join_inner(spec, imp, JoinSeams::default(), Some(budget), None)
 }
 
 /// [`conf_join`] with `B`'s test seams.
@@ -2004,7 +2186,19 @@ pub(crate) fn conf_join_with(
     imp: &Path,
     seams: JoinSeams,
 ) -> Result<JoinReport, JoinError> {
-    conf_join_inner(spec, imp, seams, None)
+    conf_join_inner(spec, imp, seams, None, None)
+}
+
+/// `CJ-MEM` (a): [`conf_join`] (`decide` `None`) or [`conf_join_decide`] on
+/// the files the pairing check already read (`pre`, from the same `spec` and
+/// `imp`); `None` reads them as those do.
+pub fn conf_join_pre(
+    spec: &Path,
+    imp: &Path,
+    decide: Option<u64>,
+    pre: Option<PreRead>,
+) -> Result<JoinReport, JoinError> {
+    conf_join_inner(spec, imp, JoinSeams::default(), decide, pre)
 }
 
 fn conf_join_inner(
@@ -2012,14 +2206,22 @@ fn conf_join_inner(
     imp: &Path,
     seams: JoinSeams,
     decide: Option<u64>,
+    pre: Option<PreRead>,
 ) -> Result<JoinReport, JoinError> {
     use std::time::{Duration, Instant};
     let _ = &seams;
     let join_started = Instant::now();
     let t = Instant::now();
-    let s = read_file(spec)?;
-    let mut index_wall: Duration = t.elapsed();
-    let i = read_file(imp)?;
+    // `index_ms` holds the specification's read as before; with `pre` the files
+    // were read by the pairing check, outside the join's timings.
+    let (s, i, mut index_wall) = match pre {
+        Some(PreRead { spec, imp }) => (spec, imp, Duration::ZERO),
+        None => {
+            let s = read_file(spec)?;
+            let w: Duration = t.elapsed();
+            (s, read_file(imp)?, w)
+        }
+    };
     if s.head.enumeration != Enumeration::Complete {
         return Err(JoinError(format!(
             "{}: the specification is `{}`, not `complete`",
@@ -2045,9 +2247,15 @@ fn conf_join_inner(
     if let Some(d) = seams.index_delay {
         std::thread::sleep(d);
     }
+    // `CJ-MEM` (d): each specification signature moved into the index; the
+    // line keeps its number, key and order (the decided post-pass reads them).
+    let spec_head = s.head;
+    let mut spec_lines: Vec<(usize, String, OrdCounts)> = Vec::with_capacity(s.lines.len());
     let mut index = SetIndex::new();
-    for (_, _, summary) in &s.lines {
-        index.insert(summary);
+    for (number, key, summary) in s.lines {
+        let CompactSummary { hash, sig, sig_est, ord } = summary;
+        index.insert_sig_owned(hash, sig, sig_est, &ord);
+        spec_lines.push((number, key, ord));
     }
     index_wall += t.elapsed();
     let t = Instant::now();
@@ -2087,9 +2295,9 @@ fn conf_join_inner(
         Verdict::Conforms
     };
     let mut report = JoinReport {
-        spec_lines: s.lines.len(),
+        spec_lines: spec_lines.len(),
         impl_lines: i.lines.len(),
-        spec: s.head,
+        spec: spec_head,
         imp: i.head,
         verdict,
         uncovered,
@@ -2113,10 +2321,10 @@ fn conf_join_inner(
             .map(|(_, k)| sig_key(k))
             .collect();
         let mut groups: HashMap<&str, Vec<Vec<u16>>> = HashMap::new();
-        for (number, key, summary) in &s.lines {
+        for (number, key, ord) in &spec_lines {
             let g = sig_key(key);
             if wanted.contains(g) {
-                groups.entry(g).or_default().push(ord_u16(&summary.ord, spec, *number)?);
+                groups.entry(g).or_default().push(ord_u16(ord, spec, *number)?);
             }
         }
         let mut d = DecideReport::new(budget);

@@ -149,15 +149,18 @@ fn main() -> ExitCode {
     // The pairing check, before anything is compared: failures refuse the join,
     // warnings go to stderr. Without `decide`: Decide itself refuses a count
     // above 65535 in a line it classifies, so that warning would only repeat it.
+    // `CJ-MEM` (a): the check's reading of the two files, reused by the join.
+    let mut pre: Option<traceforge::conformance::PreRead> = None;
     if !no_check {
         let opts = traceforge::conformance::PairingOpts { decide: false, ..pairing_opts };
-        match traceforge::conformance::check_pairing(spec, imp, opts) {
-            Ok(r) if r.passed() => {
+        match traceforge::conformance::check_pairing_keep(spec, imp, opts, true) {
+            Ok((r, p)) if r.passed() => {
+                pre = p;
                 for w in &r.warnings {
                     eprintln!("conf-join: pairing: warning: {}: {}", w.row, w.what);
                 }
             }
-            Ok(r) => {
+            Ok((r, _)) => {
                 for f in &r.failures {
                     eprintln!("conf-join: pairing: {}: {}", f.row, f.what);
                 }
@@ -194,9 +197,9 @@ fn main() -> ExitCode {
     }
     let joined = match (merge, decide) {
         (true, false) => traceforge::conformance::conf_join_merge(spec, imp),
-        (false, false) => traceforge::conformance::conf_join(spec, imp),
+        (false, false) => traceforge::conformance::conf_join_pre(spec, imp, None, pre),
         (true, true) => traceforge::conformance::conf_join_merge_decide(spec, imp, budget),
-        (false, true) => traceforge::conformance::conf_join_decide(spec, imp, budget),
+        (false, true) => traceforge::conformance::conf_join_pre(spec, imp, Some(budget), pre),
     };
     // `--witness-dir`: the graphs, after the join; an unusable store refuses the run.
     let joined = match (joined, &witness) {

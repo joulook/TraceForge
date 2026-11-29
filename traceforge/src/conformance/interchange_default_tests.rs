@@ -2041,3 +2041,809 @@ fn dv_conf_join_answers_are_unchanged() {
     assert_eq!((plain.verdict, plain.uncovered.clone()), (fresh.0, fresh.1.clone()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Added by the tester (feat/cj-mem, `CJ-MEM` (a)–(e)).
+// ---------------------------------------------------------------------------
+
+/// The reader before `CJ-MEM` (the base snapshot's `read_file`, copied): the
+/// file read whole by `read_to_string`, split by `str::lines`, one `HashMap`
+/// of every key. The oracle of the line reader's equivalence.
+fn cjm_old_read_file(
+    path: &Path,
+) -> Result<crate::conformance::interchange::ReadFile, crate::conformance::interchange::JoinError> {
+    use crate::conformance::interchange::{header_of, parse_line_n, sorted_names, JoinError, ReadFile};
+    let at = |line: Option<usize>, what: String| {
+        JoinError(match line {
+            Some(n) => format!("{}: line {n}: {what}", path.display()),
+            None => format!("{}: {what}", path.display()),
+        })
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| at(None, e.to_string()))?;
+    let mut raw = text.lines();
+    let first = raw
+        .next()
+        .ok_or_else(|| at(None, "the file is empty".to_string()))?;
+    let head = header_of(first).map_err(|e| at(Some(1), e))?;
+    let names = sorted_names(&head.visible);
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut lines = Vec::new();
+    let mut ns = Vec::new();
+    for (i, l) in raw.enumerate() {
+        let number = i + 2;
+        let (key, summary, n) = parse_line_n(l, &names).map_err(|e| at(Some(number), e))?;
+        if let Some(earlier) = seen.insert(key.clone(), number) {
+            return Err(JoinError(format!(
+                "{}: line {number} repeats line {earlier}",
+                path.display()
+            )));
+        }
+        lines.push((number, key, summary));
+        ns.push(n);
+    }
+    Ok(ReadFile { head, lines, ns })
+}
+
+/// A read file as text: the header, every line's number, normal form and
+/// summary (`Debug`: hash, signature, estimate, order), the `n`s; or the
+/// refusal's text.
+fn cjm_render(
+    r: &Result<crate::conformance::interchange::ReadFile, crate::conformance::interchange::JoinError>,
+) -> String {
+    match r {
+        Err(e) => format!("ERR {}", e.0),
+        Ok(f) => {
+            let mut out = format!("{:?}\n", f.head);
+            for (number, key, summary) in &f.lines {
+                out.push_str(&format!("{number} {key} {summary:?}\n"));
+            }
+            out.push_str(&format!("{:?}\n", f.ns));
+            out
+        }
+    }
+}
+
+fn cjm_write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// `ab_line` with an `n` (outside the normal form) and a value `k`.
+fn cjm_line(k: usize, ab: u32, n: Option<u64>) -> String {
+    let base = dv_line(&dv_acq(k), &dv_acq(k), ab);
+    match n {
+        None => base,
+        Some(n) => format!("{},\"n\":{n}}}", &base[..base.len() - 1]),
+    }
+}
+
+/// Added by the tester (feat/cj-mem, `CJ-MEM` (b), (c), (e)). The line
+/// reader against the old whole-file reader on crafted files: line ends
+/// (LF, CRLF, a lone `\r` at the end, `\r\r\n`, no final newline), the empty
+/// file, header-only files, refused lines, invalid UTF-8 before / in / after a
+/// refused header, a refused line or a duplicate, duplicates (by text and by
+/// normal form, a third occurrence), a missing file, a directory, and a long
+/// file with an invalid byte at its end after a refusal at line 2. Each case's
+/// outcome is also derived by hand (`want`: the refusal's text, or the line
+/// count), so that the oracle is not the only judge. Failing direction: a line
+/// split unlike `str::lines`, a line refusal or duplicate reported before an
+/// invalid byte later in the file, a duplicate naming the wrong earlier line.
+#[test]
+fn cjm_line_reader_equals_the_old_reader() {
+    use crate::conformance::interchange::read_file;
+    let dir = scratch("cjm-reader");
+    let l1 = cjm_line(1, 1, Some(3));
+    let l2 = cjm_line(2, 0, None);
+    let l3 = cjm_line(3, 1, Some(1));
+    // l1 with blanks after every colon: the same normal form, another text.
+    let l1_spaced = l1.replace(':', ": ");
+    assert_ne!(l1_spaced, l1);
+    let bad = r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[],"b":[]},"counts":[],"x":1}"#;
+    let h = AB;
+    let cat = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
+    let utf8 = "stream did not contain valid UTF-8";
+    // (name, bytes, want): want = Ok(number of lines) or Err(text after "<path>: ").
+    let mut cases: Vec<(&str, Vec<u8>, Result<usize, String>)> = vec![
+        ("empty", vec![], Err("the file is empty".into())),
+        ("head-only-lf", cat(&[h.as_bytes(), b"\n"]), Ok(0)),
+        ("head-only-nolf", h.as_bytes().to_vec(), Ok(0)),
+        ("head-only-crlf", cat(&[h.as_bytes(), b"\r\n"]), Ok(0)),
+        ("lf-only", b"\n".to_vec(), Err("line 1: the header is not JSON: EOF while parsing a value at line 1 column 0".into())),
+        ("crlf-only", b"\r\n".to_vec(), Err("line 1: the header is not JSON: EOF while parsing a value at line 1 column 0".into())),
+        (
+            "crlf",
+            cat(&[h.as_bytes(), b"\r\n", l1.as_bytes(), b"\r\n", l2.as_bytes(), b"\r\n"]),
+            Ok(2),
+        ),
+        (
+            "mixed-nolf",
+            cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\r\n", l2.as_bytes(), b"\n", l3.as_bytes()]),
+            Ok(3),
+        ),
+        // A lone `\r` at the end stays in the last line, which is then not
+        // in the writers' form.
+        ("trailing-cr-line", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\r"]),
+            Err("line 3: the line is not in the form the writers emit".into())),
+        // `\r\r\n`: one `\r` stays.
+        ("cr-cr-lf", cat(&[h.as_bytes(), b"\r\r\n", l1.as_bytes(), b"\r\r\n"]), Err("line 1: the header is not in the form".into())),
+        ("cr-cr-lf-line", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\r\r\n"]),
+            Err("line 2: the line is not in the form the writers emit".into())),
+        ("blank-line", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n\n", l2.as_bytes(), b"\n"]),
+            Err("line 3: not JSON: EOF while parsing a value at line 1 column 0".into())),
+        ("bad-line", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", bad.as_bytes(), b"\n", l2.as_bytes(), b"\n"]),
+            Err("line 3: unknown key `x`".into())),
+        ("bad-line-then-utf8", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", bad.as_bytes(), b"\n", l2.as_bytes(), b"\n\xff\n"]),
+            Err(utf8.into())),
+        ("bad-line-then-utf8-nolf", cat(&[h.as_bytes(), b"\n", bad.as_bytes(), b"\n", l2.as_bytes(), b"\n\xe2\x82"]),
+            Err(utf8.into())),
+        ("utf8-in-bad-line", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n{\"x\":\"\xff\"}\n", l2.as_bytes(), b"\n"]),
+            Err(utf8.into())),
+        ("utf8-in-good-line-pos", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\xc3\n"]),
+            Err(utf8.into())),
+        ("dup", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\n", l1.as_bytes(), b"\n"]),
+            Err("line 4 repeats line 2".into())),
+        // Not the writers' form: refused, not a duplicate.
+        ("spaced", cat(&[h.as_bytes(), b"\n", l2.as_bytes(), b"\n", l1.as_bytes(), b"\n", l1_spaced.as_bytes(), b"\n"]),
+            Err("line 4: the line is not in the form the writers emit".into())),
+        ("spaced-then-utf8", cat(&[h.as_bytes(), b"\n", l1_spaced.as_bytes(), b"\n", l1.as_bytes(), b"\n\xff"]),
+            Err(utf8.into())),
+        ("dup-crlf", cat(&[h.as_bytes(), b"\r\n", l1.as_bytes(), b"\r\n", l1.as_bytes(), b"\n"]),
+            Err("line 3 repeats line 2".into())),
+        ("dup-third", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\n", l3.as_bytes(), b"\n", l2.as_bytes(), b"\n", l2.as_bytes(), b"\n"]),
+            Err("line 5 repeats line 3".into())),
+        ("dup-then-utf8", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\n\xfe"]),
+            Err(utf8.into())),
+        ("utf8-then-dup", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n\xc3\n", l1.as_bytes(), b"\n"]),
+            Err(utf8.into())),
+        ("dup-then-bad", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l1.as_bytes(), b"\n", bad.as_bytes(), b"\n"]),
+            Err("line 3 repeats line 2".into())),
+        ("bad-then-dup", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", bad.as_bytes(), b"\n", l1.as_bytes(), b"\n"]),
+            Err("line 3: unknown key `x`".into())),
+        ("bad-head", cat(&[b"{}\n", l1.as_bytes(), b"\n"]), Err("line 1: the header's `format` is not 1".into())),
+        ("bad-head-then-utf8", cat(&[b"{}\n", l1.as_bytes(), b"\n\x80\n"]), Err(utf8.into())),
+        ("utf8-in-head", cat(&[b"{\"\xff\"}\n", l1.as_bytes(), b"\n"]), Err(utf8.into())),
+        ("bom-head", cat(&[b"\xef\xbb\xbf", h.as_bytes(), b"\n"]), Err("line 1: the header is not JSON".into())),
+    ];
+    // A long file: 3000 lines with `n`s, one 20 KiB line (a string value
+    // across the reader's buffer), then the same with a refusal at line 2
+    // and an invalid byte at the very end.
+    let mut long: Vec<u8> = format!("{h}\n").into_bytes();
+    let wide = format!(
+        r#"{{"statuses":{{"a":"done","b":"done"}},"words":{{"a":[{{"s":"{}"}}],"b":[{{"r":"{}"}}]}},"counts":[0,1]}}"#,
+        "é".repeat(10_000),
+        "é".repeat(10_000)
+    );
+    long.extend_from_slice(wide.as_bytes());
+    long.push(b'\n');
+    for k in 0..3000 {
+        long.extend_from_slice(cjm_line(k + 10, (k % 2) as u32, (k % 2 == 0).then_some(k as u64 + 1)).as_bytes());
+        long.extend_from_slice(if k % 5 == 0 { b"\r\n" } else { b"\n" });
+    }
+    cases.push(("long", long.clone(), Ok(3001)));
+    let mut long_bad: Vec<u8> = format!("{h}\n{bad}\n").into_bytes();
+    long_bad.extend_from_slice(&long[h.len() + 1..]);
+    cases.push(("long-bad", long_bad.clone(), Err("line 2: unknown key `x`".into())));
+    long_bad.push(0xff);
+    cases.push(("long-bad-utf8", long_bad, Err(utf8.into())));
+    let mut long_dup = long.clone();
+    long_dup.extend_from_slice(wide.as_bytes());
+    cases.push(("long-dup", long_dup.clone(), Err("line 3003 repeats line 2".into())));
+    long_dup.extend_from_slice(b"\n\xc0");
+    cases.push(("long-dup-utf8", long_dup, Err(utf8.into())));
+
+    let mut paths: Vec<(String, PathBuf, Result<usize, String>)> = cases
+        .into_iter()
+        .map(|(name, bytes, want)| (name.to_owned(), cjm_write(&dir, &format!("{name}.jsonl"), &bytes), want))
+        .collect();
+    paths.push(("missing".into(), dir.join("missing.jsonl"), Err("No such file or directory (os error 2)".into())));
+    let sub = dir.join("a-directory");
+    std::fs::create_dir_all(&sub).unwrap();
+    paths.push(("directory".into(), sub, Err("Is a directory (os error 21)".into())));
+    for (name, p, want) in &paths {
+        let old = cjm_old_read_file(p);
+        let new = read_file(p);
+        assert_eq!(cjm_render(&new), cjm_render(&old), "conformance: CJ-MEM: {name}: new and old reader");
+        match (want, &new) {
+            (Ok(n), Ok(f)) => {
+                assert_eq!(f.lines.len(), *n, "conformance: CJ-MEM: {name}: lines");
+                assert_eq!(f.ns.len(), *n, "conformance: CJ-MEM: {name}: ns");
+                // Numbers 2, 3, … in order; every key at its length.
+                for (i, (number, key, _)) in f.lines.iter().enumerate() {
+                    assert_eq!(*number, i + 2, "conformance: CJ-MEM: {name}: line number");
+                    assert_eq!(key.capacity(), key.len(), "conformance: CJ-MEM (e): {name}: key capacity");
+                }
+            }
+            (Err(w), Err(e)) => {
+                let prefix = format!("{}: {w}", p.display());
+                assert!(e.0.starts_with(&prefix), "conformance: CJ-MEM: {name}: got {:?}, want prefix {prefix:?}", e.0);
+            }
+            _ => panic!("conformance: CJ-MEM: {name}: got {}, want {want:?}", cjm_render(&new)),
+        }
+    }
+    // The `n`s of the long file, by hand: k even → k + 1.
+    let f = read_file(&paths.iter().find(|x| x.0 == "long").unwrap().1).unwrap();
+    assert_eq!(f.ns[0], None);
+    for k in 0..3000usize {
+        assert_eq!(f.ns[k + 1], (k % 2 == 0).then_some(k as u64 + 1));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Added by the tester (feat/cj-mem, `CJ-MEM` (c)). `SeenKeys` directly: a
+/// kept key found by its hash and compared in full; an owned key; and, since
+/// no seam forces two keys onto one 64-bit hash, a collision simulated by the
+/// caller's `kept` view — the key registered at index 0 is `K`, but index 0
+/// holds the different key `OTHER` (as if `OTHER` had taken `K`'s hash
+/// first): `K` must not be reported, `add_indexed` must refuse the occupied
+/// hash, and `K` stored owned must then be found with its own line.
+#[test]
+fn cjm_seen_keys() {
+    use crate::conformance::interchange::SeenKeys;
+    // Kept keys of the caller: (line number, key).
+    let kept: Vec<(usize, String)> = vec![(2, "A".into()), (3, "B".into())];
+    let view = |i: usize| (kept[i].0, kept[i].1.as_str());
+    let mut s = SeenKeys::default();
+    assert_eq!(s.check("A", view), None);
+    assert!(s.add_indexed("A", 0));
+    assert_eq!(s.check("A", view), Some(2));
+    assert_eq!(s.check("B", view), None);
+    assert!(s.add_indexed("B", 1));
+    assert_eq!(s.check("B", view), Some(3));
+    assert_eq!(s.check("C", view), None);
+    // A prefix / extension of a kept key is another key.
+    assert_eq!(s.check("AB", view), None);
+    assert_eq!(s.check("", view), None);
+    // An owned key (a line the caller does not keep).
+    s.add_owned("T".into(), 7);
+    assert_eq!(s.check("T", view), Some(7));
+    assert_eq!(s.check("A", view), Some(2));
+    // The simulated collision.
+    let held: Vec<(usize, String)> = vec![(2, "OTHER".into())];
+    let hview = |i: usize| (held[i].0, held[i].1.as_str());
+    let mut c = SeenKeys::default();
+    assert!(c.add_indexed("K", 0));
+    assert_eq!(c.check("K", hview), None, "conformance: CJ-MEM: a held hash of another key is no duplicate");
+    assert!(!c.add_indexed("K", 1), "conformance: CJ-MEM: the occupied hash is refused");
+    c.add_owned("K".into(), 5);
+    assert_eq!(c.check("K", hview), Some(5));
+    // The hash slot still answers for the key that holds it.
+    let real: Vec<(usize, String)> = vec![(2, "K".into())];
+    assert_eq!(c.check("K", |i| (real[i].0, real[i].1.as_str())), Some(2));
+}
+
+/// Summaries over `a`, `b`, `ra`, `rb` (the `DV_HEAD4` header), parsed as the
+/// join parses them.
+fn cjm_summaries(lines: &[String]) -> Vec<crate::conformance::compact::CompactSummary> {
+    use crate::conformance::interchange::{parse_line_n, sorted_names};
+    let names = sorted_names(&["a", "b", "ra", "rb"].map(String::from));
+    lines.iter().map(|l| parse_line_n(l, &names).unwrap().1).collect()
+}
+
+/// Added by the tester (feat/cj-mem, `CJ-MEM` (d)). `insert_sig_owned`
+/// against `insert` on one sequence of summaries — new signatures, other
+/// orders of a held signature, exact duplicates, a repeated block — on a set
+/// and on a counting set, with real hashes and with every hash forced to one
+/// value (one bucket: slots told apart by `Sig ==`): every step's (id,
+/// outcome), the counters, the entries (with counts) and every query's answer
+/// must be equal; the stored count is derived by hand (40 signatures × 3
+/// distinct orders = 120 stored, 40 × 2 + 40 × 4 duplicates).
+#[test]
+fn cjm_insert_sig_owned_equals_insert() {
+    use crate::conformance::compact::{CompactSummary, Inserted, SetIndex};
+    let v = |k: usize| format!(r#"{{"t":"V","f":[{k}]}}"#);
+    let line = |k: usize, o: &[u16; 12]| dv_line4(&v(k), &v(k + 1000), "done", o);
+    let mut lines = Vec::new();
+    for k in 0..40 {
+        for o in [&DV_S1, &DV_S0, &DV_S1, &DV_S2, &DV_S0] {
+            lines.push(line(k, o));
+        }
+    }
+    for k in 0..40 {
+        for o in [&DV_S2, &DV_S1, &DV_S0, &DV_S2] {
+            lines.push(line(k, o));
+        }
+    }
+    let real = cjm_summaries(&lines);
+    let mut forced = real.clone();
+    for s in &mut forced {
+        s.hash = 0;
+    }
+    let mut queries: Vec<String> = Vec::new();
+    for k in 0..45 {
+        for o in [&DV_S0, &DV_S1, &DV_S2, &DV_SALL] {
+            queries.push(line(k, o));
+        }
+    }
+    queries.push(dv_line4(&v(1), &v(1002), "done", &DV_SALL));
+    queries.push(dv_line4(&v(1), &v(1001), "blocked", &DV_SALL));
+    let qreal = cjm_summaries(&queries);
+    let mut qforced = qreal.clone();
+    for s in &mut qforced {
+        s.hash = 0;
+    }
+    for (what, seq, qs) in [("real", &real, &qreal), ("forced", &forced, &qforced)] {
+        for counting in [false, true] {
+            let mk = || if counting { SetIndex::with_multiplicities() } else { SetIndex::new() };
+            let (mut a, mut b) = (mk(), mk());
+            let mut stored = 0;
+            for (i, s) in seq.iter().enumerate() {
+                let x = a.insert(s);
+                let CompactSummary { hash, sig, sig_est, ord } = s.clone();
+                let y = b.insert_sig_owned(hash, sig, sig_est, &ord);
+                assert_eq!(x, y, "conformance: CJ-MEM (d): {what} counting={counting}: step {i}");
+                if matches!(x.1, Inserted::Stored(_)) {
+                    stored += 1;
+                }
+            }
+            assert_eq!(stored, 120, "conformance: CJ-MEM (d): {what}: stored");
+            assert_eq!(a.stats(), b.stats(), "conformance: CJ-MEM (d): {what} counting={counting}: stats");
+            assert_eq!(a.stats().duplicates, 40 * 2 + 40 * 4);
+            assert_eq!(a.len(), b.len());
+            let ea: Vec<String> = a.entries_counted().map(|e| format!("{e:?}")).collect();
+            let eb: Vec<String> = b.entries_counted().map(|e| format!("{e:?}")).collect();
+            assert_eq!(ea, eb, "conformance: CJ-MEM (d): {what} counting={counting}: entries");
+            assert_eq!(ea.len(), 120);
+            for (j, q) in qs.iter().enumerate() {
+                assert_eq!(a.covers(q), b.covers(q), "conformance: CJ-MEM (d): {what}: query {j}");
+            }
+            assert_eq!(a.stats(), b.stats(), "conformance: CJ-MEM (d): {what} counting={counting}: stats after queries");
+        }
+    }
+}
+
+/// `PreRead`'s file against `read_file`'s, field by field.
+fn cjm_same_file(
+    what: &str,
+    pre: &crate::conformance::interchange::ReadFile,
+    path: &Path,
+) {
+    use crate::conformance::interchange::read_file;
+    let rf = read_file(path).unwrap_or_else(|e| panic!("conformance: CJ-MEM: {what}: {e:?}"));
+    assert_eq!(pre.head, rf.head, "conformance: CJ-MEM (a): {what}: head");
+    assert_eq!(pre.ns, rf.ns, "conformance: CJ-MEM (a): {what}: ns");
+    assert_eq!(pre.lines.len(), rf.lines.len(), "conformance: CJ-MEM (a): {what}: lines");
+    for (x, y) in pre.lines.iter().zip(&rf.lines) {
+        assert_eq!((x.0, &x.1), (y.0, &y.1), "conformance: CJ-MEM (a): {what}: number, key");
+        assert_eq!(format!("{:?}", x.2), format!("{:?}", y.2), "conformance: CJ-MEM (a): {what}: summary");
+    }
+    assert_eq!(cjm_render(&Ok(rf)), cjm_render(&cjm_old_read_file(path)));
+}
+
+/// A join report as `conf-join` prints it, the timings masked (the three
+/// join timings, decide's, the RSS).
+fn cjm_join_text(r: &mut JoinReport) -> String {
+    r.index_ms = 0;
+    r.lookup_ms = 0;
+    r.join_ms = 0;
+    if let Some(d) = r.decide.as_mut() {
+        d.ms = 0;
+    }
+    let m: String = r
+        .measurements(0)
+        .lines()
+        .filter(|l| !l.starts_with("peak_rss_kb"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    format!("{}{m}", r.render())
+}
+
+/// `dv_line4` with an `n`.
+fn cjm_line4(x: &str, y: &str, rb: &str, counts: &[u16], n: u64) -> String {
+    let l = dv_line4(x, y, rb, counts);
+    format!("{},\"n\":{n}}}", &l[..l.len() - 1])
+}
+
+/// Added by the tester (feat/cj-mem, `CJ-MEM` (a)). `check_pairing_keep` on
+/// two valid files with `n` fields (one spec line without) and CRLF line ends: the report equals `check_pairing`'s, the `PreRead` equals
+/// `read_file` (and the old reader) for each file, and the join given it
+/// prints what the join that reads the files prints, without and with
+/// `decide` (violations, a false alarm, no-slot and no-bucket lines; the
+/// uncovered `n` total). `keep` false and `--merge` give no `PreRead`.
+#[test]
+fn cjm_pre_read_equals_read_file_and_join() {
+    use crate::conformance::interchange::{conf_join_decide, conf_join_pre};
+    use crate::conformance::pairing::{check_pairing, check_pairing_keep, PairingOpts};
+    let dir = scratch("cjm-pre");
+    let s = |t: &str| format!("\"{t}\"");
+    let v = |k: usize| format!(r#"{{"t":"V","f":[{k}]}}"#);
+    let mut spec = vec![
+        cjm_line4(&s("A"), &s("B"), "done", &DV_S1, 2),
+        cjm_line4(&s("A"), &s("B"), "done", &DV_S2, 9),
+        dv_line4(&s("A"), &s("C"), "done", &DV_SALL),
+    ];
+    for k in 0..200 {
+        spec.push(cjm_line4(&v(k), &v(k + 1000), "done", &DV_SALL, k as u64 + 1));
+    }
+    let imp = vec![
+        cjm_line4(&s("A"), &s("B"), "done", &DV_S0, 4),
+        cjm_line4(&s("A"), &s("B"), "done", &DV_SALL, 1),
+        cjm_line4(&s("A"), &s("C"), "done", &DV_S1, 6),
+        cjm_line4(&s("A"), &s("D"), "done", &DV_SALL, 3),
+        cjm_line4(&v(5), &v(1006), "done", &DV_SALL, 5),
+        cjm_line4(&v(5), &v(1005), "done", &DV_SALL, 8),
+        cjm_line4(&v(5), &v(1005), "done", &DV_S0, 7),
+        cjm_line4(&s("A"), &s("B"), "blocked", &DV_SALL, 10),
+    ];
+    let crlf = |head: &str, ls: &[String]| -> Vec<u8> {
+        let mut t = format!("{head}\r\n");
+        for (i, l) in ls.iter().enumerate() {
+            t.push_str(l);
+            t.push_str(if i % 2 == 0 { "\r\n" } else { "\n" });
+        }
+        t.into_bytes()
+    };
+    let sp = cjm_write(&dir, "spec.jsonl", &crlf(DV_HEAD4, &spec));
+    let ip = cjm_write(&dir, "impl.jsonl", &crlf(DV_HEAD4, &imp));
+    let opts = PairingOpts { merge: false, decide: false };
+    let plain = check_pairing(&sp, &ip, opts).unwrap();
+    assert!(plain.passed(), "conformance: CJ-MEM: {}", plain.render());
+    let keep = || {
+        let (r, pre) = check_pairing_keep(&sp, &ip, opts, true).unwrap();
+        assert_eq!(r.render(), plain.render(), "conformance: CJ-MEM (a): the report");
+        pre.expect("conformance: CJ-MEM (a): a PreRead")
+    };
+    let pre = keep();
+    assert_eq!(pre.spec.lines.len(), spec.len());
+    assert_eq!(pre.imp.lines.len(), imp.len());
+    assert_eq!(pre.spec.ns[2], None);
+    assert_eq!(pre.imp.ns[0], Some(4));
+    cjm_same_file("spec", &pre.spec, &sp);
+    cjm_same_file("impl", &pre.imp, &ip);
+    // keep false, --merge: no PreRead; the reports as check_pairing's.
+    let (r, none) = check_pairing_keep(&sp, &ip, opts, false).unwrap();
+    assert!(none.is_none());
+    assert_eq!(r.render(), plain.render());
+    let mopts = PairingOpts { merge: true, decide: false };
+    let (r, none) = check_pairing_keep(&sp, &ip, mopts, true).unwrap();
+    assert!(none.is_none(), "conformance: CJ-MEM (a): no PreRead under --merge");
+    assert_eq!(r.render(), check_pairing(&sp, &ip, mopts).unwrap().render());
+    // The joins.
+    let mut a = conf_join_pre(&sp, &ip, None, Some(pre)).unwrap();
+    let mut b = join_ok(&sp, &ip);
+    let mut c = conf_join_pre(&sp, &ip, None, None).unwrap();
+    assert_eq!(b.verdict, Verdict::Violation);
+    // Uncovered by hand: S0 of A/B, A/C S1, A/D, V5/V1006, V5/V1005 S0, blocked.
+    assert_eq!(b.uncovered.len(), 6);
+    assert_eq!(b.uncovered_total, Some(4 + 6 + 3 + 5 + 7 + 10));
+    let tb = cjm_join_text(&mut b);
+    assert_eq!(cjm_join_text(&mut a), tb, "conformance: CJ-MEM (a): join with PreRead");
+    assert_eq!(cjm_join_text(&mut c), tb, "conformance: CJ-MEM (a): join_pre without PreRead");
+    let mut a = conf_join_pre(&sp, &ip, Some(1000), Some(keep())).unwrap();
+    let mut b = conf_join_decide(&sp, &ip, 1000).unwrap();
+    let mut c = conf_join_pre(&sp, &ip, Some(1000), None).unwrap();
+    {
+        let d = b.decide.as_ref().unwrap();
+        assert_eq!((d.violations, d.false_alarms, d.unresolved), (5, 1, 0));
+    }
+    let tb = cjm_join_text(&mut b);
+    assert!(tb.contains("decide_violations: 5\n"), "conformance: CJ-MEM: {tb}");
+    assert_eq!(cjm_join_text(&mut a), tb, "conformance: CJ-MEM (a): decide with PreRead");
+    assert_eq!(cjm_join_text(&mut c), tb, "conformance: CJ-MEM (a): decide join_pre without PreRead");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Added by the tester (feat/cj-mem, `CJ-MEM` (a)). A line that does not
+/// parse (an unknown key) in one file: the pairing check passes (the line
+/// counts for C6 by its text only), gives no `PreRead`, and the join then
+/// refuses with `read_file`'s text — the old reader's — naming the line.
+#[test]
+fn cjm_no_pre_read_when_a_line_does_not_parse() {
+    use crate::conformance::interchange::{conf_join_pre, read_file};
+    use crate::conformance::pairing::{check_pairing, check_pairing_keep, PairingOpts};
+    let dir = scratch("cjm-nopre");
+    let good: Vec<String> = (0..20).map(|k| cjm_line(k, 1, Some(2))).collect();
+    let mut bad = good.clone();
+    bad.insert(7, format!("{},\"x\":1}}", &good[3][..good[3].len() - 1]));
+    let gp = file(&dir, "good.jsonl", AB, &good);
+    let bp = file(&dir, "bad.jsonl", AB, &bad);
+    let opts = PairingOpts::default();
+    for (what, sp, ip, at) in [("spec", &bp, &gp, &bp), ("impl", &gp, &bp, &bp)] {
+        let (r, pre) = check_pairing_keep(sp, ip, opts, true).unwrap();
+        assert!(r.passed(), "conformance: CJ-MEM: {what}: {}", r.render());
+        assert_eq!(r.render(), check_pairing(sp, ip, opts).unwrap().render());
+        assert!(pre.is_none(), "conformance: CJ-MEM (a): {what}: no PreRead");
+        for decide in [None, Some(1000)] {
+            let e = conf_join_pre(sp, ip, decide, None).unwrap_err();
+            let want = format!("{}: line 9: unknown key `x`", at.display());
+            assert_eq!(e.0, want, "conformance: CJ-MEM: {what}: the join's refusal");
+            assert_eq!(read_file(at).err().unwrap().0, want);
+            assert_eq!(cjm_old_read_file(at).err().unwrap().0, want);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Added by the tester (feat/cj-mem, `CJ-MEM` (c) in the pairing check). C6
+/// over kept lines, a line that does not parse (by text), and lines after it
+/// (kept no more: owned), a line not in the writers' form (by text), and a
+/// third occurrence: the failures derived by hand, the same with and without
+/// `keep`; under `--merge` the order checks by hand.
+#[test]
+fn cjm_pairing_c6_unchanged() {
+    use crate::conformance::pairing::{check_pairing, check_pairing_keep, PairingOpts};
+    let dir = scratch("cjm-c6");
+    let la = cjm_line(1, 1, None);
+    let lb = cjm_line(2, 1, Some(5));
+    let lc = cjm_line(3, 0, None);
+    let junk = r#"{"x":1}"#.to_string();
+    let lines = vec![
+        la.clone(),                 // 2
+        la.replace(':', ": "),      // 3: not parsed (not the writers' form): by text
+        junk.clone(),               // 4: not parsed
+        junk.clone(),               // 5: repeats 4 (text)
+        la.clone(),                 // 6: repeats 2 (kept, after the refusal)
+        lb.clone(),                 // 7: owned
+        lb.clone(),                 // 8: repeats 7
+        la.clone(),                 // 9: repeats 2
+        lc.clone(),                 // 10
+    ];
+    let sp = file(&dir, "spec.jsonl", AB, &lines);
+    let ip = file(&dir, "impl.jsonl", AB, &[la.clone(), lb.clone(), lc.clone()]);
+    let want: Vec<String> = [(5, 4), (6, 2), (8, 7), (9, 2)]
+        .iter()
+        .map(|(n, m)| format!("C6 {}: line {n} repeats line {m}", sp.display()))
+        .collect();
+    let opts = PairingOpts::default();
+    let plain = check_pairing(&sp, &ip, opts).unwrap();
+    let got: Vec<String> = plain.failures.iter().map(|f| format!("{} {}", f.row, f.what)).collect();
+    assert_eq!(got, want, "conformance: CJ-MEM (c): C6");
+    let (r, pre) = check_pairing_keep(&sp, &ip, opts, true).unwrap();
+    assert_eq!(r.render(), plain.render());
+    assert!(pre.is_none());
+    // The same lines with the refusal last: kept up to it.
+    let lines2 = vec![la.clone(), lb.clone(), la.clone(), lc.clone(), lb.clone(), junk.clone()];
+    let sp2 = file(&dir, "spec2.jsonl", AB, &lines2);
+    let (r, pre) = check_pairing_keep(&sp2, &ip, opts, true).unwrap();
+    let got: Vec<String> = r.failures.iter().map(|f| format!("{} {}", f.row, f.what)).collect();
+    let d = sp2.display();
+    assert_eq!(got, vec![format!("C6 {d}: line 4 repeats line 2"), format!("C6 {d}: line 6 repeats line 3")]);
+    assert_eq!(r.render(), check_pairing(&sp2, &ip, opts).unwrap().render());
+    assert!(pre.is_none());
+    // --merge: the order checks.
+    let mut sorted = vec![la.clone(), lb.clone(), lc.clone()];
+    sorted.sort();
+    let merged = vec![sorted[0].clone(), sorted[2].clone(), sorted[1].clone(), sorted[1].clone()];
+    let sp3 = file(&dir, "spec3.jsonl", AB, &merged);
+    let mopts = PairingOpts { merge: true, decide: false };
+    let (r, pre) = check_pairing_keep(&sp3, &ip, mopts, true).unwrap();
+    let d = sp3.display();
+    let got: Vec<String> = r.failures.iter().map(|f| format!("{} {}", f.row, f.what)).collect();
+    assert_eq!(
+        got,
+        vec![
+            format!("C6 {d}: line 4 precedes line 3 in byte order (--merge needs sorted files)"),
+            format!("C6 {d}: line 5 repeats line 4"),
+        ]
+    );
+    assert_eq!(r.render(), check_pairing(&sp3, &ip, mopts).unwrap().render());
+    assert!(pre.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reader that serves `data` in pieces of at most `chunk` bytes and fails
+/// with an `io::Error` (every call from then on) once `fail_at` bytes are
+/// served; with `interrupt`, its first call is `Interrupted` (retried by both
+/// readers).
+struct CjmFailAfter {
+    data: Vec<u8>,
+    pos: usize,
+    fail_at: Option<usize>,
+    chunk: usize,
+    interrupt: bool,
+}
+
+const CJM_READ_ERROR: &str = "injected read failure";
+
+impl std::io::Read for CjmFailAfter {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.interrupt {
+            self.interrupt = false;
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted"));
+        }
+        let end = self.fail_at.unwrap_or(usize::MAX).min(self.data.len());
+        if self.pos >= end {
+            return match self.fail_at {
+                Some(f) if self.pos >= f => Err(std::io::Error::other(CJM_READ_ERROR)),
+                _ => Ok(0),
+            };
+        }
+        let n = out.len().min(self.chunk).min(end - self.pos);
+        out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// The old reader over any `Read`: `read_to_string` (the old precedence),
+/// then the old line loop; `label` in place of the path.
+fn cjm_old_over<R: std::io::Read>(
+    label: &str,
+    mut r: R,
+) -> Result<crate::conformance::interchange::ReadFile, crate::conformance::interchange::JoinError> {
+    use crate::conformance::interchange::{header_of, parse_line_n, sorted_names, JoinError, ReadFile};
+    let at = |line: Option<usize>, what: String| {
+        JoinError(match line {
+            Some(n) => format!("{label}: line {n}: {what}"),
+            None => format!("{label}: {what}"),
+        })
+    };
+    let mut text = String::new();
+    r.read_to_string(&mut text).map_err(|e| at(None, e.to_string()))?;
+    let mut raw = text.lines();
+    let first = raw.next().ok_or_else(|| at(None, "the file is empty".to_string()))?;
+    let head = header_of(first).map_err(|e| at(Some(1), e))?;
+    let names = sorted_names(&head.visible);
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut lines = Vec::new();
+    let mut ns = Vec::new();
+    for (i, l) in raw.enumerate() {
+        let number = i + 2;
+        let (key, summary, n) = parse_line_n(l, &names).map_err(|e| at(Some(number), e))?;
+        if let Some(earlier) = seen.insert(key.clone(), number) {
+            return Err(JoinError(format!("{label}: line {number} repeats line {earlier}")));
+        }
+        lines.push((number, key, summary));
+        ns.push(n);
+    }
+    Ok(ReadFile { head, lines, ns })
+}
+
+/// Added by the tester (feat/cj-mem, gate cjmem-01). The precedence of
+/// `read_to_string` — a read error anywhere, then invalid UTF-8 anywhere,
+/// then the first line's own refusal or duplicate — through
+/// `FileLines::from_reader` on a reader that fails after given bytes: (1)
+/// `FileLines` called directly (`next_line`, `rest_error`) with the outcome
+/// derived by hand; (2) `read_lines` (`read_file`'s body) over it against
+/// `Read::read_to_string` on the same reader, for invalid UTF-8 then a read
+/// error (also inside one line), a read error alone (at byte 0, in the
+/// header, mid-line, at the end), and a header refusal, a line refusal or a
+/// duplicate each followed by invalid UTF-8 and a read error, by invalid
+/// UTF-8 alone and by a read error alone; every case under pieces of 1, 3
+/// and 4096 bytes, buffer capacities 1, 2, 7 and 8192, with and without an
+/// `Interrupted` first call. Failing direction: invalid UTF-8 or a line's
+/// refusal reported where a later read error is the file's refusal.
+#[test]
+fn cjm_injected_read_errors_keep_read_to_string_precedence() {
+    use crate::conformance::interchange::{read_lines, FileLines};
+    use std::io::BufReader;
+    let utf8 = "stream did not contain valid UTF-8".to_string();
+    let rd = CJM_READ_ERROR.to_string();
+    let fl = |data: &[u8], fail_at: Option<usize>| {
+        FileLines::from_reader(BufReader::with_capacity(
+            4,
+            CjmFailAfter { data: data.to_vec(), pos: 0, fail_at, chunk: 3, interrupt: false },
+        ))
+    };
+    let h = AB;
+    let l1 = cjm_line(1, 1, Some(3));
+    let l2 = cjm_line(2, 0, None);
+    let bad = r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[],"b":[]},"counts":[],"x":1}"#;
+    let cat = |parts: &[&[u8]]| -> Vec<u8> { parts.concat() };
+
+    // (1) FileLines directly.
+    let d = cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]);
+    let mut f = fl(&d, Some(d.len()));
+    assert_eq!(f.next_line().unwrap().as_deref(), Some(h));
+    assert_eq!(f.next_line().unwrap(), Some(l1.clone()));
+    assert_eq!(f.next_line(), Err(rd.clone()), "conformance: CJ-MEM: invalid UTF-8, then a read error");
+    let mut f = fl(&d, None);
+    f.next_line().unwrap();
+    f.next_line().unwrap();
+    assert_eq!(f.next_line(), Err(utf8.clone()), "conformance: CJ-MEM: invalid UTF-8 alone");
+    let d2 = cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\n"]);
+    let mut f = fl(&d2, Some(h.len() + 1 + 10));
+    assert_eq!(f.next_line().unwrap().as_deref(), Some(h));
+    assert_eq!(f.next_line(), Err(rd.clone()), "conformance: CJ-MEM: a read error alone");
+    let mut f = fl(&d2, Some(0));
+    assert_eq!(f.next_line(), Err(rd.clone()), "conformance: CJ-MEM: a read error at byte 0");
+    // rest_error after a refusal at line 2 (the caller's), the rest varied.
+    for (rest, fail, want) in [
+        (cat(&[b"\xff\n", l2.as_bytes(), b"\n"]), true, Some(rd.clone())),
+        (cat(&[b"\xff\n", l2.as_bytes(), b"\n\xfe"]), true, Some(rd.clone())),
+        (cat(&[b"\xff\n", l2.as_bytes(), b"\n"]), false, Some(utf8.clone())),
+        (cat(&[l2.as_bytes(), b"\n"]), true, Some(rd.clone())),
+        (cat(&[l2.as_bytes(), b"\n"]), false, None),
+        (vec![], false, None),
+        (vec![], true, Some(rd.clone())),
+    ] {
+        let d = cat(&[h.as_bytes(), b"\n", bad.as_bytes(), b"\n", &rest]);
+        let mut f = fl(&d, fail.then_some(d.len()));
+        f.next_line().unwrap();
+        assert_eq!(f.next_line().unwrap().as_deref(), Some(bad));
+        assert_eq!(f.rest_error(), want, "conformance: CJ-MEM: rest_error after {:?}", String::from_utf8_lossy(&rest));
+    }
+
+    // (2) read_file's body against read_to_string.
+    let end = usize::MAX;
+    // (name, data, fail_at (end = after the data), want: the text after "<label>: ")
+    let cases: Vec<(&str, Vec<u8>, Option<usize>, String)> = vec![
+        ("utf8-then-err", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("utf8-then-err-same-line", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n\xff", l2.as_bytes(), b"\n"]), Some(usize::MAX - 5), rd.clone()),
+        ("err-alone-end", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("err-alone-midline", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes(), b"\n"]), Some(usize::MAX - 10), rd.clone()),
+        ("err-at-0", vec![], Some(0), rd.clone()),
+        ("err-in-head", cat(&[h.as_bytes(), b"\n"]), Some(5), rd.clone()),
+        ("head-refusal-utf8-err", cat(&[b"{}\n", l1.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("head-refusal-utf8", cat(&[b"{}\n", l1.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]), None, utf8.clone()),
+        ("head-refusal-err", cat(&[b"{}\n", l1.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("head-refusal", cat(&[b"{}\n", l1.as_bytes(), b"\n"]), None, "line 1: the header's `format` is not 1".into()),
+        ("line-refusal-utf8-err", cat(&[h.as_bytes(), b"\n", bad.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("line-refusal-utf8", cat(&[h.as_bytes(), b"\n", bad.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]), None, utf8.clone()),
+        ("line-refusal-err", cat(&[h.as_bytes(), b"\n", bad.as_bytes(), b"\n", l2.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("line-refusal", cat(&[h.as_bytes(), b"\n", bad.as_bytes(), b"\n", l2.as_bytes(), b"\n"]), None, "line 2: unknown key `x`".into()),
+        ("dup-utf8-err", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l1.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("dup-utf8", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l1.as_bytes(), b"\n\xff\n", l2.as_bytes(), b"\n"]), None, utf8.clone()),
+        ("dup-err", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes()]), Some(end), rd.clone()),
+        ("dup", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n", l1.as_bytes(), b"\n", l2.as_bytes()]), None, "line 3 repeats line 2".into()),
+        ("utf8-then-dup-err", cat(&[h.as_bytes(), b"\n", l1.as_bytes(), b"\n\xc3\n", l1.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("two-utf8-err", cat(&[h.as_bytes(), b"\n\xff\n\xfe\n", l1.as_bytes(), b"\n"]), Some(end), rd.clone()),
+        ("clean", cat(&[h.as_bytes(), b"\r\n", l1.as_bytes(), b"\n", l2.as_bytes()]), None, String::new()),
+    ];
+    let mut runs = 0;
+    for (name, data, fail_at, want) in &cases {
+        // `usize::MAX - k`: k bytes before the end.
+        let fail_at = fail_at.map(|f| if f > data.len() { data.len() - (usize::MAX - f) } else { f });
+        for chunk in [1, 3, 4096] {
+            for cap in [1, 2, 7, 8192] {
+                for interrupt in [false, true] {
+                    let mk = || CjmFailAfter { data: data.clone(), pos: 0, fail_at, chunk, interrupt };
+                    let old = cjm_old_over("F", mk());
+                    let new = read_lines(Path::new("F"), FileLines::from_reader(BufReader::with_capacity(cap, mk())));
+                    let tag = format!("{name} chunk={chunk} cap={cap} interrupt={interrupt}");
+                    assert_eq!(cjm_render(&new), cjm_render(&old), "conformance: CJ-MEM: {tag}: new and old");
+                    if want.is_empty() {
+                        assert_eq!(new.map(|f| f.lines.len()).ok(), Some(2), "conformance: CJ-MEM: {tag}");
+                    } else {
+                        assert_eq!(new.err().map(|e| e.0), Some(format!("F: {want}")), "conformance: CJ-MEM: {tag}");
+                    }
+                    runs += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(runs, cases.len() * 24);
+}
+
+/// Added by the tester (feat/cj-mem, gate cjmem-01, optional). `ord_u16`'s
+/// refusal names the specification line through the `PreRead` path as
+/// through the join's own reading: a signature with a word of 65536 events
+/// (a 32-bit order) at lines 4 (`b` after 65535 of `a`'s events: fits) and
+/// 6 (after 65536: refused), an implementation line of that signature that
+/// no specification order covers; with `decide` both paths refuse with
+/// "decide: <spec>: line 6: count 65536 exceeds 65535", without it both
+/// joins print the same report.
+#[test]
+fn cjm_decide_ord_refusal_line_through_pre_read() {
+    use crate::conformance::interchange::{conf_join_decide, conf_join_pre};
+    use crate::conformance::pairing::{check_pairing_keep, PairingOpts};
+    const N: usize = 65_536;
+    let dir = scratch("cjm-ord");
+    let big = |b_after: usize| -> String {
+        let mut s = String::from(r#"{"statuses":{"a":"done","b":"done"},"words":{"a":["#);
+        s.push_str(&vec![r#"{"s":"x"}"#; N].join(","));
+        s.push_str(r#"],"b":[{"r":"x"}]},"counts":["#);
+        s.push_str(&vec!["0"; N].join(","));
+        s.push_str(&format!(",{b_after}]}}"));
+        s
+    };
+    let spec = vec![cjm_line(1, 1, None), cjm_line(2, 1, None), big(N - 1), cjm_line(3, 0, None), big(N)];
+    let imp = vec![cjm_line(1, 1, None), big(0)];
+    let sp = file(&dir, "spec.jsonl", AB, &spec);
+    let ip = file(&dir, "impl.jsonl", AB, &imp);
+    let keep = || {
+        let (r, pre) = check_pairing_keep(&sp, &ip, PairingOpts::default(), true).unwrap();
+        assert!(r.passed(), "conformance: CJ-MEM: {}", r.render());
+        pre.expect("conformance: CJ-MEM: a PreRead")
+    };
+    let want = format!("decide: {}: line 6: count 65536 exceeds 65535", sp.display());
+    let old = conf_join_decide(&sp, &ip, 1000).err().map(|e| e.0);
+    let new = conf_join_pre(&sp, &ip, Some(1000), Some(keep())).err().map(|e| e.0);
+    assert_eq!(old.as_deref(), Some(want.as_str()), "conformance: CJ-MEM: the join's own reading");
+    assert_eq!(new, old, "conformance: CJ-MEM: through PreRead");
+    let mut a = conf_join_pre(&sp, &ip, None, Some(keep())).unwrap();
+    let mut b = join_ok(&sp, &ip);
+    assert_eq!(b.uncovered.len(), 1);
+    assert_eq!(cjm_join_text(&mut a), cjm_join_text(&mut b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
