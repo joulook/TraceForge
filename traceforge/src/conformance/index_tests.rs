@@ -219,12 +219,28 @@ fn ei_opaque_and_decval_keep_the_scan() {
         Val::new(Opaque(1, 99)),
         Val::new(Opaque(3, 0)),
     ]);
+    // Updated by the tester (feat/cj-dechash): DecVal is now hashed by the
+    // value key, so it no longer keeps the scan: each signature has its own
+    // chain (ids as the linear scan's, cost 0 for a new signature and 1 for a
+    // held one), and under a constant key the scan is as before.
     use crate::conformance::interchange::DecVal;
-    linear_fixture(
+    let decoded = || -> Vec<Val> {
         ["1", "2", "1", "3"]
             .map(|s| Val::new(DecVal(s.into())))
-            .into(),
-    );
+            .into()
+    };
+    with_test_key(|_| 0, || linear_fixture(decoded()));
+    let mut compact = CompactIndex::new(false);
+    let mut set = SetIndex::new();
+    for (value, (id, cost)) in decoded().into_iter().zip([(0u32, 0), (1, 0), (0, 1), (2, 0)]) {
+        let s = summary(value);
+        let before = compact.stats().sig_tests;
+        assert_eq!(compact.insert(&s).0, id, "conformance: dechash: compact id");
+        assert_eq!(compact.stats().sig_tests - before, cost, "conformance: dechash: compact cost");
+        let before = set.stats().sig_tests;
+        assert_eq!(set.insert(&s).0, id, "conformance: dechash: set id");
+        assert_eq!(set.stats().sig_tests - before, cost, "conformance: dechash: set cost");
+    }
 }
 
 #[test]

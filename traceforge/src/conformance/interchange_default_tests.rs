@@ -1844,3 +1844,200 @@ fn h_g_the_scan() {
     assert_eq!(controls, 16, "conformance: H: G: the positive control's files");
     note!("H-G\tscanned {scanned}\tcontrols {controls}\tpatterns {}", pats.len());
 }
+// =========================================================================
+// feat/cj-dechash (the tester's): decoded values in the value key
+// =========================================================================
+//
+// `DecVal` is hashed by `Sig::value_key`, so a specification whose lines differ
+// only in values no longer shares one slot chain per shape. Derived first:
+// with `n` signatures of one shape, the old (constant) key makes insertion `i`
+// scan `i` slots before creating its own, Σ = n(n−1)/2 `Sig ==` tests for
+// the distinct signatures; the new key makes every chain a singleton, so a new
+// signature costs 0 and a second order of a held signature costs 1. The join's
+// answers must not move: `value_key` only selects the chain.
+
+/// One line over `a`, `b`: `a` sends `sent`, `b` receives `got`, `ab` the
+/// count of `a`'s events before `b`'s receive.
+fn dv_line(sent: &str, got: &str, ab: u32) -> String {
+    format!(
+        r#"{{"statuses":{{"a":"done","b":"done"}},"words":{{"a":[{{"s":{sent}}}],"b":[{{"r":{got}}}]}},"counts":[0,{ab}]}}"#
+    )
+}
+fn dv_acq(k: usize) -> String {
+    format!(r#"{{"t":"Acq","f":[{k}]}}"#)
+}
+
+/// Added by the tester (feat/cj-dechash). A specification of `N + M` lines
+/// read through `read_file`: `N` signatures of one shape that differ only in
+/// the value (`Acq(k)`), the first `M` of them with a second order. Inserted
+/// into a `SetIndex` as `conf-join` does: `sig_tests` is `M` for the inserts
+/// (one hit per second order) and `N + M` for querying every line; the old
+/// constant key gave `N(N−1)/2 + M(M+1)/2` and `(N+M)(N+M+1)/2`-scale counts
+/// (measured with the change reverted, see the report). Failing direction:
+/// DecVal not in the key (counts quadratic), or a key splitting equal
+/// signatures (a second order would make a second slot).
+#[test]
+fn dv_the_index_of_a_decoded_file_is_linear() {
+    use crate::conformance::compact::{Covers, SetIndex};
+    use crate::conformance::interchange::read_file;
+    const N: usize = 3000;
+    const M: usize = 1000;
+    let dir = scratch("dv-linear");
+    let mut lines = Vec::new();
+    for k in 0..N {
+        lines.push(dv_line(&dv_acq(k), &dv_acq(k), 1));
+        if k < M {
+            lines.push(dv_line(&dv_acq(k), &dv_acq(k), 0));
+        }
+    }
+    let spec = file(&dir, "spec.jsonl", AB, &lines);
+    let s = read_file(&spec).unwrap();
+    assert_eq!(s.lines.len(), N + M);
+    let mut index = SetIndex::new();
+    for (_, _, summary) in &s.lines {
+        index.insert(summary);
+    }
+    let st = index.stats();
+    let inserts = st.sig_tests;
+    for (_, _, summary) in &s.lines {
+        assert!(matches!(index.covers(summary).1, Covers::Found(_)));
+    }
+    let queries = index.stats().sig_tests - inserts;
+    note!("DV-LINEAR N={N} M={M} buckets={} signatures={} entries={} insert_sig_tests={inserts} query_sig_tests={queries}",
+        st.buckets, st.signatures, st.entries);
+    assert_eq!((st.buckets, st.signatures, st.entries), (1, N, N + M));
+    assert_eq!(inserts, M, "conformance: dechash: insert sig_tests");
+    assert_eq!(queries, N + M, "conformance: dechash: query sig_tests");
+    // The old behaviour's count, N(N−1)/2 for the new slots alone, is far above.
+    assert!(inserts + queries < N * (N - 1) / 2 / 100);
+    // The same file against itself conforms.
+    let r = join_ok(&spec, &spec);
+    assert_eq!((r.verdict, r.uncovered.len()), (Verdict::Conforms, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const DV_HEAD4: &str = concat!(
+    r#"{"format":1,"tool":"t","program":"req","size":"2","visible":["a","b","ra","rb"],"#,
+    r#""model":"p2p","enumeration":"complete","encoding":1}"#
+);
+// Four one-event threads, `a` sends X, `b` sends Y, `ra` receives X, `rb`
+// receives Y (counts event-major, as `decide_tests`): Σ0 = {a<ra, b<rb},
+// Σ1 = Σ0 + {a<rb}, Σ2 = Σ0 + {b<ra}, Σ = all four pairs.
+const DV_S0: [u16; 12] = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0];
+const DV_S1: [u16; 12] = [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0];
+const DV_S2: [u16; 12] = [0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0];
+const DV_SALL: [u16; 12] = [0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0];
+
+fn dv_line4(x: &str, y: &str, rb: &str, counts: &[u16]) -> String {
+    let cs: Vec<String> = counts.iter().map(u16::to_string).collect();
+    format!(
+        concat!(
+            r#"{{"statuses":{{"a":"done","b":"done","ra":"done","rb":"{}"}},"#,
+            r#""words":{{"a":[{{"s":{}}}],"b":[{{"s":{}}}],"#,
+            r#""ra":[{{"r":{}}}],"rb":[{{"r":{}}}]}},"#,
+            r#""counts":[{}]}}"#
+        ),
+        rb, x, y, x, y, cs.join(",")
+    )
+}
+
+/// Added by the tester (feat/cj-dechash). A small join whose answers are
+/// derived by hand, over a specification with 300 filler signatures of the
+/// same shape (so that chains matter): the verdict, the uncovered lines with
+/// their classes in file order, and the decide classification, the same on
+/// the in-memory join (SetIndex, the changed key), under a constant key (the
+/// old behaviour) and on the merge join (no SetIndex). Failing direction: a
+/// key that changes slot identity (a covered line reported, or a not-found
+/// line reported no-slot).
+#[test]
+fn dv_conf_join_answers_are_unchanged() {
+    use crate::conformance::interchange::{conf_join_decide, conf_join_merge_decide, MissClass};
+    let dir = scratch("dv-join");
+    let s = |t: &str| format!("\"{t}\"");
+    let v = |k: usize| format!(r#"{{"t":"V","f":[{k}]}}"#);
+    let mut spec = vec![
+        dv_line4(&s("A"), &s("B"), "done", &DV_S1),
+        dv_line4(&s("A"), &s("B"), "done", &DV_S2),
+        dv_line4(&s("A"), &s("C"), "done", &DV_SALL),
+    ];
+    for k in 0..300 {
+        spec.push(dv_line4(&v(k), &v(k + 1000), "done", &DV_SALL));
+    }
+    spec.sort_unstable();
+    // (line, expected class: None = covered, expected decide outcome word)
+    let cases: Vec<(String, Option<MissClass>, &str)> = vec![
+        // first request: neither Σ1 nor Σ2 ≤ Σ0, both together cover it
+        (dv_line4(&s("A"), &s("B"), "done", &DV_S0), Some(MissClass::NotFound), "false-alarm"),
+        (dv_line4(&s("A"), &s("B"), "done", &DV_SALL), None, ""),
+        (dv_line4(&s("A"), &s("B"), "done", &DV_S1), None, ""),
+        // k = 1, Σ not ≤ Σ1
+        (dv_line4(&s("A"), &s("C"), "done", &DV_S1), Some(MissClass::NotFound), "violation"),
+        (dv_line4(&s("A"), &s("C"), "done", &DV_SALL), None, ""),
+        // values the specification lacks: no slot, k = 0
+        (dv_line4(&s("A"), &s("D"), "done", &DV_SALL), Some(MissClass::NoSlot), "violation"),
+        (dv_line4(&v(5), &v(1006), "done", &DV_SALL), Some(MissClass::NoSlot), "violation"),
+        (dv_line4(&v(5), &v(1005), "done", &DV_SALL), None, ""),
+        (dv_line4(&v(299), &v(1299), "done", &DV_SALL), None, ""),
+        (dv_line4(&v(5), &v(1005), "done", &DV_S0), Some(MissClass::NotFound), "violation"),
+        // another status: no bucket
+        (dv_line4(&s("A"), &s("B"), "blocked", &DV_SALL), Some(MissClass::NoBucket), "violation"),
+    ];
+    let mut imp: Vec<&(String, Option<MissClass>, &str)> = cases.iter().collect();
+    imp.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    let want: Vec<(MissClass, String, &str)> = imp
+        .iter()
+        .filter_map(|(l, c, d)| c.map(|c| (c, l.clone(), *d)))
+        .collect();
+    assert_eq!(want.len(), 6);
+    let imp_lines: Vec<&str> = imp.iter().map(|c| c.0.as_str()).collect();
+    let sp = file(&dir, "spec.jsonl", DV_HEAD4, &spec);
+    let ip = file(&dir, "impl.jsonl", DV_HEAD4, &imp_lines);
+    type Answer = (Verdict, Vec<(MissClass, String)>, Vec<(String, usize, usize)>, (usize, usize, usize));
+    let answer = |r: &JoinReport| -> Answer {
+        let d = r.decide.as_ref().expect("conformance: dechash: decide ran");
+        (
+            r.verdict,
+            r.uncovered.clone(),
+            d.entries
+                .iter()
+                .map(|e| (e.decision.outcome.word().to_owned(), e.decision.group, e.decision.effective))
+                .collect(),
+            (d.violations, d.false_alarms, d.unresolved),
+        )
+    };
+    let fresh = answer(&conf_join_decide(&sp, &ip, 1000).unwrap());
+    // by hand
+    assert_eq!(fresh.0, Verdict::Violation);
+    assert_eq!(
+        fresh.1,
+        want.iter().map(|(c, l, _)| (*c, l.clone())).collect::<Vec<_>>(),
+        "conformance: dechash: the uncovered lines"
+    );
+    assert_eq!(
+        fresh.2.iter().map(|(w, _, _)| w.as_str()).collect::<Vec<_>>(),
+        want.iter().map(|(_, _, d)| *d).collect::<Vec<_>>(),
+        "conformance: dechash: the decide outcomes"
+    );
+    assert_eq!(fresh.3, (5, 1, 0));
+    for ((w, k, _), (c, l, _)) in fresh.2.iter().zip(&want) {
+        let k_want = match (c, l.contains(r#""A"}],"b":[{"s":"B""#)) {
+            (MissClass::NotFound, true) => 2,
+            (MissClass::NotFound, false) => 1,
+            _ => 0,
+        };
+        assert_eq!(*k, k_want, "conformance: dechash: k of {l} ({w})");
+    }
+    // the old behaviour (a constant key: one chain per shape) and the merge
+    let mut old = None;
+    crate::conformance::sig::with_test_key(
+        |_| 0,
+        || old = Some(answer(&conf_join_decide(&sp, &ip, 1000).unwrap())),
+    );
+    assert_eq!(old.unwrap(), fresh, "conformance: dechash: constant key");
+    let merged = answer(&conf_join_merge_decide(&sp, &ip, 1000).unwrap());
+    assert_eq!(merged, fresh, "conformance: dechash: merge join");
+    // Without --decide: the same verdict and lines.
+    let plain = join_ok(&sp, &ip);
+    assert_eq!((plain.verdict, plain.uncovered.clone()), (fresh.0, fresh.1.clone()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

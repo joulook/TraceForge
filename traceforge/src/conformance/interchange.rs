@@ -1165,8 +1165,11 @@ where
 
 /// A decoded value: its canonical bytes. Equality is byte equality, the
 /// format's comparison (J1); every decoded value has this one concrete type, so
-/// equal decoded signatures share `Sig::hash128`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// equal decoded signatures share `Sig::hash128`. `Hash` is the string's, so it
+/// agrees with `==`; `Sig::value_key` uses it (registered in `value_hashers`):
+/// without it, signatures that differ only in values share one chain and every
+/// insert compares the whole chain (conf-join's quadratic index, A2A E4).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DecVal(pub(crate) String);
 
 /// A file's `enumeration` (R1).
