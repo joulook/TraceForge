@@ -551,7 +551,10 @@ fn t4_the_line_writer() {
     assert_eq!(visible_of(&head), ["a", "b"]);
     let got: BTreeSet<String> = lines.into_iter().collect();
     let want: BTreeSet<String> = [
-        r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[{"s":{"t":"Acq","f":[0]}}],"b":[{"r":null}]},"counts":[0,0]}"#,
+        // Updated by the tester for the hiding change (HIDING-DESIGN §5,
+        // JMC-REMAINING §12): ⊥ is not in the word, so `b`'s word is empty and
+        // the line has one count (before: `"b":[{"r":null}]`, `"counts":[0,0]`).
+        r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[{"s":{"t":"Acq","f":[0]}}],"b":[]},"counts":[0]}"#,
         r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[{"s":{"t":"Acq","f":[0]}}],"b":[{"r":{"t":"Acq","f":[0]}}]},"counts":[0,1]}"#,
     ]
     .into_iter()

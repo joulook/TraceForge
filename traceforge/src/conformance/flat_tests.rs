@@ -556,9 +556,17 @@ fn blocked_b(receives: bool) -> Prog {
 }
 
 /// Criterion 4's mutation fixture (D4): `A: n := nondet(); if n = v_on then
-/// send^v(C,1) else send^i(D,1) ‖ C: recv_msg() ‖ D: recv_msg_block()`;
+/// send^v(C,1) else send^i(D,1); send(C,2) ‖ C: recv^b() ‖ D: recv_msg_block()`;
 /// spawned `a, c, d`; Bag channels `main` creates. `v_on = true` is the
 /// criterion's orientation, `false` the other.
+///
+/// Updated by the tester for the hiding change (HIDING-DESIGN §4/§5, the
+/// lead's ruling 2026-11-28): `C` was `recv_msg()`, whose ⊥ read is now
+/// invisible, so the first (send^v) graph was itself non-flat and a
+/// first-graph-only scan was no longer told apart. `C` now receives blocking
+/// and `A` always sends it a 2 after the branch, so `C` never reads ⊥ — and
+/// the graphs are still two in the send^v branch (`C` reads 1 or 2) and one in
+/// the other (`C` reads 2); `(a,2)` is still the branch's send.
 fn branchy(v_on: bool) -> Prog {
     prog(move || {
         let (tx_c, rx_c) = bag_chan();
@@ -569,9 +577,10 @@ fn branchy(v_on: bool) -> Prog {
             } else {
                 tx_d.send_msg_as(Visibility::Invisible, 1);
             }
+            tx_c.send_msg(2);
         });
         let _c = named("c", move || {
-            let _x: Option<i32> = rx_c.recv_msg();
+            let _x: i32 = rx_c.recv_msg_block();
         });
         let _d = named("d", move || {
             let _y: i32 = rx_d.recv_msg_block();
@@ -579,30 +588,42 @@ fn branchy(v_on: bool) -> Prog {
     })
 }
 
-/// F3's tie (D-tie, the tester's addition for the tie-break mutation): `M:
-/// send(W,1) ‖ W: x := recv^b(); send(X,1) ‖ X: y := recv_msg()`
-/// (non-blocking), spawned **`x, w, m`** — so `x` has the smaller `ThreadId`
-/// and `w` the smaller name. In the graph where `X` reads ⊥ its receive and
-/// `W`'s are unordered by `ord`, a tie broken by name: `w` first. Then `W`'s
-/// send to `X` is saturated before `X`'s slot, whose options are `W`'s send
-/// (fails: ⟨rcv,1⟩ vs ⟨rcv,⊥⟩) then ⊥: 2 options. In the graph where `X`
-/// reads 1, `W`'s receive precedes by `ord`: 1 option per slot. Run totals
-/// self-conformance: `calls 2, visits 10, src 5, rec 4, w 2, md 5`. Broken
-/// by `ThreadId` or by reversed name, `x` first: its slot has no send yet,
-/// only ⊥ — `src 4`.
-fn tie() -> Prog {
-    prog(|| {
+/// F3's tie (D-tie, the tester's addition for the tie-break mutation).
+///
+/// Updated by the tester for the hiding change (HIDING-DESIGN §4/§5, the
+/// lead's ruling 2026-11-28): the old `X: y := recv_msg()` could read ⊥, which
+/// now makes the Spec non-flat (refused under `Flat`), so the tie is rebuilt
+/// with no ⊥ reachable: `M: send(W,1) ‖ N: send(X,0) ‖ W: x := recv^b();
+/// send(X,1) ‖ X: y := recv^b()` (Bag), spawned **`X, W, m, n`**, the first two
+/// named `n1`, `n2`. In the graph where `X` reads `N`'s 0, its receive and
+/// `W`'s are unordered by `ord` — the tie, broken by name. With `tie()`'s
+/// names (`n1 = x`, `n2 = w`: `X` has the smaller `ThreadId`, `W` the smaller
+/// name) `W` goes first, its send to `X` is saturated before `X`'s slot, and
+/// `X`'s slot has two options; with the names swapped (`tie_named("w", "x")`,
+/// same `ThreadId`s) `X` goes first with one option. Measured run totals
+/// (self-conformance, `Flat`): `calls 2, visits 12, src 5, rec 4, w 2, md 6`
+/// for `tie()`, `src 4` with the names swapped — so `src` depends on the
+/// names alone, which is what a `ThreadId` tie-break could not do.
+fn tie_named(n1: &'static str, n2: &'static str) -> Prog {
+    prog(move || {
         let (tx_w, rx_w) = bag_chan();
         let (tx_x, rx_x) = bag_chan();
-        let _x = named("x", move || {
-            let _y: Option<i32> = rx_x.recv_msg();
+        let tx_n = tx_x.clone();
+        let _x = named(n1, move || {
+            let _y: i32 = rx_x.recv_msg_block();
         });
-        let _w = named("w", move || {
+        let _w = named(n2, move || {
             let _v: i32 = rx_w.recv_msg_block();
             tx_x.send_msg(1);
         });
         let _m = named("m", move || tx_w.send_msg(1));
+        let _n = named("n", move || tx_n.send_msg(0));
     })
+}
+
+/// [`tie_named`] with `X` named `x` and `W` named `w`.
+fn tie() -> Prog {
+    tie_named("x", "w")
 }
 
 /// `ex:naive`'s pair at `k`, encoding 1 (`c_first`) or 2.
@@ -1342,31 +1363,65 @@ fn c03a_a_self_send() {
 }
 
 /// **Criterion 3(b) (D3).** A non-blocking receive reading ⊥ (the engine's
-/// rule: ⊥ with a send available — two Impl graphs, measured): run totals
-/// `calls 2, visits 6, src 3 (1 + 2: sources before None), rec 2, w 2, md 3`.
+/// rule: ⊥ with a send available — two Impl graphs, measured).
+///
+/// Updated by the tester for the hiding change (HIDING-DESIGN §4/§5, the
+/// lead's ruling 2026-11-28): a receive that read ⊥ is not visible, and the
+/// flatness check (`precheck::eligibility`) reads the same predicate, so this
+/// Spec — `b`'s poll reads ⊥ in one of its graphs — is not communication-flat.
+/// Every flat-capable engine under `Flat` refuses it naming `b`'s poll at
+/// `(t1, 1)`; every engine under `Sweep`, and the non-flat engines, still
+/// conform. Before: conforms everywhere, with the run totals `calls 2,
+/// visits 6, src 3, rec 2, w 2, md 3` under `Flat`.
 #[test]
 fn c03b_a_non_blocking_receive_reading_bottom() {
     let p = nb_bottom();
     let v = vis(&["a", "b"]);
-    let (imps, _) = families(&cfg(ConsType::Bag), &v, &p, &p);
+    let (imps, specs) = families(&cfg(ConsType::Bag), &v, &p, &p);
     assert_eq!(imps.len(), 2, "conformance: B reads 1 or ⊥");
-    boundary(
-        "nb-bottom",
-        cfg(ConsType::Bag),
-        &v,
-        &p,
-        &p,
-        0,
-        F {
-            calls: 2,
-            visits: 6,
-            src: 3,
-            rec: 2,
-            w: 2,
-            md: 3,
-            ..F::default()
-        },
+    // The premise: `b`'s event (t1, 1) is the poll, and it reads ⊥ in some Spec graph.
+    let poll = specs.iter().find_map(|g| {
+        let e = Event::new(tid(g, "b"), 1);
+        matches!(g.label(e), LabelEnum::RecvMsg(r) if r.is_non_blocking() && r.rf().is_none())
+            .then(|| e.to_string())
+    });
+    assert_eq!(poll.as_deref(), Some("(t1, 1)"), "conformance: b's ⊥ poll at (t1, 1)");
+    let refusal = ConfError::SpecNotCommunicationFlat {
+        thread: "b".to_string(),
+        pos: "(t1, 1)".to_string(),
+    };
+    assert_eq!(
+        eligibility_of(cfg(ConsType::Bag), &v, &p, &p).err(),
+        Some(refusal.clone()),
+        "conformance: the precheck refuses the ⊥ Spec"
     );
+    let mut bad = Vec::new();
+    for s in SELECTORS {
+        for e in [
+            Eng::Enum,
+            Eng::Stateful,
+            Eng::CFirst,
+            Eng::Gated(GatedMode::Exhaustive, GatePolicy::Never),
+            Eng::Gated(GatedMode::Exhaustive, GatePolicy::Always),
+            Eng::Gated(GatedMode::FirstFailure, GatePolicy::Always),
+        ] {
+            for cover in [CompletionCover::Sweep, CompletionCover::Flat] {
+                if cover == CompletionCover::Flat && !e.flat_capable() {
+                    continue;
+                }
+                let r = verify(cc(e, cfg(ConsType::Bag), &v, s, cover), &p, &p);
+                let ok = if cover == CompletionCover::Flat {
+                    r.as_ref().err() == Some(&refusal)
+                } else {
+                    class(&r) == "conforms"
+                };
+                if !ok {
+                    bad.push(format!("nb-bottom {e:?} {s:?} {cover:?}: {}", class(&r)));
+                }
+            }
+        }
+    }
+    fail_if(bad, "criterion 3 nb-bottom");
 }
 
 /// **Criterion 3(c) (D3).** A blocking receive with nothing deliverable owns
@@ -1683,17 +1738,45 @@ fn c04_the_branch_dependent_spec_is_refused_in_both_orientations() {
         "conformance: v_on = false: the send^i branch completes first"
     );
     let v = vis(&["a", "c"]);
+    // Updated by the tester for the hiding change (see `branchy`): `C` cannot
+    // read ⊥, so the first non-flat event of the scan (graphs in completion
+    // order, threads by `ThreadId`) is `a`'s send^i at (t1, 2) in both
+    // orientations, as before the change — checked here by hand on the graphs.
+    // With `v_on = true` the first graph has no non-flat event at all, so a
+    // first-graph-only scan would accept: that is what this orientation detects.
     for v_on in [true, false] {
         let p = branchy(v_on);
         let (_, specs) = families(&cfg(ConsType::Bag), &v, &p, &p);
-        let g = specs
+        let non_flat = |g: &ExecutionGraph| {
+            g.thread_ids().into_iter().find_map(|t| {
+                (0..g.thread_size(t) as u32).map(|i| Event::new(t, i)).find(|&e| {
+                    matches!(g.label(e), LabelEnum::SendMsg(_) | LabelEnum::RecvMsg(_))
+                        && !is_visible(g, e, &v)
+                })
+            })
+        };
+        assert!(
+            specs.iter().all(|g| (0..g.thread_size(tid(g, "c")) as u32)
+                .all(|i| !matches!(g.label(Event::new(tid(g, "c"), i)), LabelEnum::RecvMsg(r) if r.rf().is_none()))),
+            "conformance: v_on = {v_on}: c reads ⊥ in a graph"
+        );
+        assert_eq!(
+            non_flat(&specs[0]).is_none(),
+            v_on,
+            "conformance: v_on = {v_on}: the first graph is flat iff v_on"
+        );
+        let (g, e) = specs
             .iter()
-            .find(|g| !is_visible(g, Event::new(tid(g, "a"), 2), &v))
-            .expect("conformance: the send^i graph");
-        let pos = Event::new(tid(g, "a"), 2).to_string();
+            .find_map(|g| non_flat(g).map(|e| (g, e)))
+            .expect("conformance: a non-flat Spec event");
+        let name = g.get_thread_tclab(e.thread).name().clone().expect("conformance: named");
+        assert!(
+            name == "a" && e == Event::new(tid(g, "a"), 2) && matches!(g.label(e), LabelEnum::SendMsg(_)),
+            "conformance: v_on = {v_on}: the first non-flat event is a's send^i, not {name} {e}"
+        );
         let want = ConfError::SpecNotCommunicationFlat {
-            thread: "a".to_string(),
-            pos,
+            thread: name,
+            pos: e.to_string(),
         };
         for e in [
             Eng::CFirst,
@@ -1726,7 +1809,11 @@ fn c04_the_branch_dependent_spec_is_refused_in_both_orientations() {
 /// D5's expectation for a registry pair, by name: `Some(true)` flat,
 /// `Some(false)` not, `None` decided by [`independent_scan`] (the corpus).
 fn c05_expected(name: &str) -> Option<bool> {
-    const FLAT: [&str; 13] = [
+    // Updated by the tester for the hiding change (HIDING-DESIGN §4/§5, the
+    // lead's ruling 2026-11-28): `a27` moved from FLAT to NOT_FLAT — its Spec's
+    // `b: recv_msg()` reads ⊥ in a graph (asserted in
+    // `c05_flat_equals_sweep_on_the_default_subset`), and a ⊥ read is not visible.
+    const FLAT: [&str; 12] = [
         "ex:cone",
         "relay/paper",
         "ex:sched",
@@ -1737,11 +1824,10 @@ fn c05_expected(name: &str) -> Option<bool> {
         "blocking/cfirst",
         "reset-pair",
         "forward-pop",
-        "a27",
         "R1",
         "R2",
     ];
-    const NOT_FLAT: [&str; 3] = ["relay/apparatus", "relay/paper/rev", "ex:nogate"];
+    const NOT_FLAT: [&str; 4] = ["relay/apparatus", "relay/paper/rev", "ex:nogate", "a27"];
     if name.starts_with("ex:naive/")
         || name.starts_with("mixed/server/")
         || name.starts_with("mixed/corpus/")
@@ -1944,6 +2030,14 @@ fn c05_run(fixtures: &[Fixture]) -> (Vec<String>, Vec<String>) {
 fn c05_flat_equals_sweep_on_the_default_subset() {
     let mut fixtures = registry(2..=3, 2, 3);
     fixtures.extend(mixed_fixtures());
+    // The premise of a27's move to NOT_FLAT (the hiding change): its Spec reaches a ⊥ read.
+    let a27 = fixtures.iter().find(|f| f.name == "a27").expect("conformance: a27 is registered");
+    let (_, specs) = families(&a27.config, &a27.visible, &a27.implementation, &a27.specification);
+    assert!(
+        specs.iter().any(|g| g.thread_ids().into_iter().any(|t| (0..g.thread_size(t) as u32)
+            .any(|i| matches!(g.label(Event::new(t, i)), LabelEnum::RecvMsg(r) if r.rf().is_none())))),
+        "conformance: a27's Spec reads ⊥ in some graph"
+    );
     let (bad, flat) = c05_run(&fixtures);
     assert!(
         flat.len() >= 30,
@@ -2745,40 +2839,56 @@ fn c09_the_grid_tables() {
 // =========================================================================
 
 /// **F3 (D-tie).** The tie between `W`'s and `X`'s receives in the graph where
-/// `X` reads ⊥ is broken by declared name, not by `ThreadId`: run totals
-/// `calls 2, visits 10, src 5, rec 4, w 2, md 5` (a `ThreadId` or a reversed
-/// tie-break gives `src 4`). The verdict is unaffected either way (exactness
-/// holds for any total extension of `ord`).
+/// `X` reads `N`'s 0 is broken by declared name, not by `ThreadId`: run totals
+/// `calls 2, visits 12, src 5, rec 4, w 2, md 6` on [`tie`], and `src 4` on
+/// the same program with the two names swapped (same `ThreadId`s). The verdict
+/// is unaffected either way (exactness holds for any total extension of `ord`).
+///
+/// Updated by the tester for the hiding change (see [`tie_named`]): the old
+/// program's ⊥ poll made the Spec non-flat; the new one has no ⊥ and still
+/// ties. Before: `calls 2, visits 10, src 5, rec 4, w 2, md 5` on the ⊥ tie,
+/// `src 4` argued for a `ThreadId` tie-break.
 #[test]
 fn f3_the_tie_break_is_by_declared_name() {
-    let p = tie();
-    let v = vis(&["m", "w", "x"]);
-    let (imps, _) = families(&cfg(ConsType::Bag), &v, &p, &p);
-    assert_eq!(imps.len(), 2, "conformance: X reads ⊥ or 1");
-    for e in [
-        Eng::CFirst,
-        Eng::Gated(GatedMode::Exhaustive, GatePolicy::Never),
-    ] {
-        for s in SELECTORS {
-            let r = verify(
-                cc(e, cfg(ConsType::Bag), &v, s, CompletionCover::Flat),
-                &p,
-                &p,
-            );
-            assert_eq!(class(&r), "conforms", "conformance: {e:?} {s:?}");
-            assert_eq!(
-                flat_of(outcome(&r)),
-                F {
-                    calls: 2,
-                    visits: 10,
-                    src: 5,
-                    rec: 4,
-                    w: 2,
-                    md: 5,
-                    ..F::default()
-                },
-                "conformance: {e:?} {s:?}"
-            );
+    let v = vis(&["m", "n", "w", "x"]);
+    for (p, src, what) in [(tie(), 5, "tie"), (tie_named("w", "x"), 4, "names swapped")] {
+        let (imps, specs) = families(&cfg(ConsType::Bag), &v, &p, &p);
+        assert_eq!(imps.len(), 2, "conformance: {what}: X reads 0 or 1");
+        // The premise: no ⊥ is reachable, so the Spec is flat.
+        assert!(
+            specs.iter().all(|g| g.thread_ids().into_iter().all(|t| (0..g.thread_size(t) as u32)
+                .all(|i| !matches!(g.label(Event::new(t, i)), LabelEnum::RecvMsg(r) if r.rf().is_none())))),
+            "conformance: {what}: a ⊥ read"
+        );
+        assert!(
+            matches!(eligibility_of(cfg(ConsType::Bag), &v, &p, &p), Ok(e) if e.communication_flat),
+            "conformance: {what}: the Spec is eligible"
+        );
+        for e in [
+            Eng::CFirst,
+            Eng::Gated(GatedMode::Exhaustive, GatePolicy::Never),
+        ] {
+            for s in SELECTORS {
+                let r = verify(
+                    cc(e, cfg(ConsType::Bag), &v, s, CompletionCover::Flat),
+                    &p,
+                    &p,
+                );
+                assert_eq!(class(&r), "conforms", "conformance: {what} {e:?} {s:?}");
+                assert_eq!(
+                    flat_of(outcome(&r)),
+                    F {
+                        calls: 2,
+                        visits: 12,
+                        src,
+                        rec: 4,
+                        w: 2,
+                        md: 6,
+                        ..F::default()
+                    },
+                    "conformance: {what} {e:?} {s:?}"
+                );
+            }
         }
     }
 }
@@ -2804,16 +2914,10 @@ fn l02_every_witness_is_a_complete_covering_spec_graph() {
         (
             cfg(ConsType::Bag),
             vis(&["a", "b"]),
-            nb_bottom(),
-            nb_bottom(),
-        ),
-        (
-            cfg(ConsType::Bag),
-            vis(&["a", "b"]),
             blocked_b(true),
             blocked_b(true),
         ),
-        (cfg(ConsType::Bag), vis(&["m", "w", "x"]), tie(), tie()),
+        (cfg(ConsType::Bag), vis(&["m", "n", "w", "x"]), tie(), tie()),
         (
             cfg(ConsType::Bag),
             naive_visible(3),
@@ -2821,7 +2925,21 @@ fn l02_every_witness_is_a_complete_covering_spec_graph() {
             naive_self(3, false),
         ),
     ];
+    // Updated by the tester for the hiding change (HIDING-DESIGN §4/§5, the
+    // lead's ruling 2026-11-28): `flat_cover` called directly requires an
+    // eligible Spec. `nb_bottom`'s Spec reads ⊥, so it is no longer eligible
+    // and its case is removed (asserted below, so the precondition is
+    // explicit); `tie` is the new ⊥-free tie of F3, still eligible.
+    assert_eq!(
+        eligibility_of(cfg(ConsType::Bag), &vis(&["a", "b"]), &nb_bottom(), &nb_bottom()).err(),
+        Some(ConfError::SpecNotCommunicationFlat { thread: "b".to_string(), pos: "(t1, 1)".to_string() }),
+        "conformance: the removed case is ineligible"
+    );
     for (config, v, imp, spec) in cases {
+        assert!(
+            matches!(eligibility_of(config.clone(), &v, &imp, &spec), Ok(e) if e.communication_flat),
+            "conformance: a kept case's Spec is eligible ({v:?})"
+        );
         let (imps, specs) = families(&config, &v, &imp, &spec);
         let spec_keys = keys(&specs, &v);
         let ctx = flat::FlatCtx::new(&config, &v, &spec);

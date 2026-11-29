@@ -352,9 +352,18 @@ fn visible_events(graph: &ExecutionGraph, tid: ThreadId, visible: &[String]) -> 
 /// on an undeclared thread reads false (its well-formedness is
 /// [`check_annotation`]'s concern). "Resolves" is today's name comparison; an
 /// ambiguous name is `wobs`'s `AmbiguousName` error, not the predicate's.
+///
+/// **A receive that read ⊥ is never visible** (JMC-REMAINING §12, HIDING-DESIGN
+/// §4/§5): a non-blocking receive with no `rf` is not a communication event of
+/// the word, whatever its thread and annotation, as in JMC. Every consumer of
+/// a graph's events reads this one predicate (`wobs` rows, `sig`, the flat
+/// precheck, the gates), so they agree; `flat.rs`'s `offer_is_visible` judges
+/// offers, which have no `rf` yet, and only asserts what the precheck already
+/// decided. Readers still accept `{"r":null}` in old files.
 pub(crate) fn is_visible(graph: &ExecutionGraph, e: Event, visible: &[String]) -> bool {
     let annotation = match graph.label(e) {
         LabelEnum::SendMsg(l) => l.annotation(),
+        LabelEnum::RecvMsg(l) if l.rf().is_none() => return false,
         LabelEnum::RecvMsg(l) => l.annotation(),
         _ => return false,
     };
@@ -594,16 +603,66 @@ mod tests {
         }
     }
 
-    /// A non-blocking receive that reads nothing observes ⊥ — and *is* an
-    /// observation, because a `RecvMsg` label exists for it.
+    /// A non-blocking receive that reads nothing is **not** an observation
+    /// (HIDING-DESIGN §5, JMC-REMAINING §12): the receive label exists, but a
+    /// receive that read ⊥ is never in the word. Updated by the tester for
+    /// the hiding change: before it, this test expected one `Obs::Recv(None)`.
     #[test]
     fn a_non_blocking_receive_reading_nothing_observes_bottom() {
         let g = run_once(Config::builder().build(), || {
             let _: Option<i32> = recv_msg();
         });
+        // The premise: the label exists, with no `rf`.
+        let main = main_thread_id();
+        let polls: Vec<Event> = (0..g.thread_size(main) as u32)
+            .map(|i| Event::new(main, i))
+            .filter(|&e| matches!(g.label(e), LabelEnum::RecvMsg(r) if r.rf().is_none()))
+            .collect();
+        assert_eq!(polls.len(), 1, "conformance: the ⊥ receive label must exist");
+        assert!(!is_visible(&g, polls[0], &names(&["main"])));
         let w = wobs(&g, &names(&["main"])).unwrap();
-        assert_eq!(w.of("main").len(), 1);
-        assert_eq!(w.of("main")[0].1, Obs::Recv(None));
+        assert!(w.of("main").is_empty(), "conformance: ⊥ observed: {:?}", w.of("main"));
+    }
+
+    /// The ⊥ rule holds whatever the annotation: a receive marked explicitly
+    /// `Visible` on a declared thread that read nothing is not visible either.
+    /// To break it: test the annotation before `rf`.
+    #[test]
+    fn a_receive_marked_visible_that_read_nothing_is_not_visible() {
+        let g = run_once(Config::builder().build(), || {
+            let _: Option<i32> = crate::recv_msg_as(Visibility::Visible);
+        });
+        let main = main_thread_id();
+        let polls: Vec<Event> = (0..g.thread_size(main) as u32)
+            .map(|i| Event::new(main, i))
+            .filter(|&e| matches!(g.label(e), LabelEnum::RecvMsg(r)
+                if r.rf().is_none()
+                    && r.annotation() == Annotation::Explicit(Visibility::Visible)))
+            .collect();
+        assert_eq!(polls.len(), 1, "conformance: the premise: one explicitly visible ⊥ receive");
+        assert!(!is_visible(&g, polls[0], &names(&["main"])));
+        assert!(wobs(&g, &names(&["main"])).unwrap().of("main").is_empty());
+    }
+
+    /// A blocking receive and a send of the same declared thread stay visible
+    /// beside a ⊥ poll: only the ⊥ receive leaves the word. `w` sends 7 to
+    /// main, main receives it blocking, then polls (nothing more is sent).
+    #[test]
+    fn only_the_bottom_receive_leaves_the_word() {
+        let g = run_once(Config::builder().build(), || {
+            let _w = spawn_named("w", || {
+                send_msg(main_thread_id(), 7i32);
+            });
+            let _v: i32 = recv_msg_block();
+            let _: Option<i32> = recv_msg();
+            send_msg(main_thread_id(), 8i32);
+        });
+        let w = wobs(&g, &names(&["main", "w"])).unwrap();
+        let main: Vec<&Obs> = w.of("main").iter().map(|(_, o)| o).collect();
+        assert_eq!(main.len(), 2, "conformance: main's word: {main:?}");
+        assert!(matches!(main[0], Obs::Recv(Some(v)) if v == &Val::new(7i32)), "conformance: {main:?}");
+        assert!(matches!(main[1], Obs::Send(v) if v == &Val::new(8i32)), "conformance: {main:?}");
+        assert_eq!(w.of("w").len(), 1);
     }
 
     /// A blocking receive with nothing to read contributes **no** observation,

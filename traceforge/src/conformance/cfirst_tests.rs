@@ -1387,8 +1387,10 @@ fn is_paper_g(s: &Summary) -> bool {
 }
 
 /// The first completion: `a` reads ⊥, `b` reads and sends, `c` blocked.
+/// Updated by the tester for the hiding change (HIDING-DESIGN §5): `a`'s ⊥ is
+/// no longer in its word, so `a`'s word is empty (before: `[Recv(None)]`).
 fn is_first_completion(s: &Summary) -> bool {
-    matches!(word(s, "a"), [Obs::Recv(None)])
+    word(s, "a").is_empty()
         && matches!(word(s, "b"), [Obs::Recv(Some(_)), Obs::Send(_)])
         && word(s, "c").is_empty()
         && s.sig.status("c") == Some(Status::Blocked)

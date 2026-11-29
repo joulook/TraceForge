@@ -463,10 +463,18 @@ fn c2_nondet_installs_and_flips_are_not_gated() {
     // now refuses. Declaring `w` visible restores a complete census; the
     // property under test — that the coin toss fires no gate of its own — is
     // untouched by which threads are declared visible.
+    //
+    // Updated by the tester for the hiding change (HIDING-DESIGN §5,
+    // JMC-REMAINING §12): `w`'s event was a ⊥ poll, which no longer adds an
+    // observation, so F42 skipped it as inert even with `w` declared visible.
+    // `w` now sends to main instead — a send of a declared thread always adds
+    // an observation — so declaring `w` visible defeats F42 again, and the
+    // coin toss still decides whether main's send happens.
     let gates = gates_fired(
         || {
-            let w = named("w", || {
-                let _: Option<u64> = crate::recv_msg();
+            let main = crate::thread::main_thread_id();
+            let w = named("w", move || {
+                crate::send_msg(main, 2u64);
             });
             if crate::nondet() {
                 crate::send_msg(w, 1u64);
@@ -3175,6 +3183,11 @@ fn the_inert_counter_conserves_the_gate_call_count() {
 /// - two visible threads that both branch on `nondet()`, which is F49's own
 ///   shape and the one that drives the replay frontier hardest.
 ///
+/// Since the hiding change (HIDING-DESIGN §5; updated by the tester) the third
+/// shape's fresh ⊥ receives are inert by definition — ⊥ is not in the word —
+/// and the test expects exactly those (2); the claim below is about sends and
+/// value-reading receives.
+///
 /// **Measured**: `inert_gates == 0` on all four. No counterexample was found,
 /// which is weaker than a proof and is the honest statement of what was done.
 /// The mechanism agrees: the overwrite path installs and removes the
@@ -3232,12 +3245,24 @@ fn no_visible_threads_fresh_event_is_inert() {
         ),
     ] {
         let out = verify_conformance(fifo(), p, || {}, names(vis), 0);
+        // Updated by the tester for the hiding change (HIDING-DESIGN §5,
+        // JMC-REMAINING §12): a receive that read ⊥ is no longer an
+        // observation, so its fresh gate leaves the count where it was and is
+        // inert by definition (sound: gates only skip checks, never branches).
+        // On `reads_bottom` the fresh ⊥ receives are `v`'s poll (nobody ever
+        // sends to `v`) and `v2`'s poll in the executions where it reads ⊥;
+        // each is added fresh once — its other occurrences are replays, and
+        // `v2` reading 9 is a revisit — so the count is 2 (derived, and
+        // matching the run). Every other fresh event here is a send or a
+        // receive that read a value, so the other cases stay at 0.
+        let want = if name == "reads_bottom" { 2 } else { 0 };
         assert_eq!(
-            out.inert_gates, 0,
-            "{name}: every thread is declared visible, so a fresh event on any of \
-             them contributes an observation — yet {} gate(s) were skipped as \
-             inert. A visible thread's fresh event left the observation count \
-             where it was, which is the case F42's predicate does not cover.",
+            out.inert_gates, want,
+            "{name}: every thread is declared visible, so every fresh event but a \
+             ⊥ receive contributes an observation — yet {} gate(s) were skipped as \
+             inert, not {want}. A visible thread's fresh send or value-reading \
+             receive left the observation count where it was, which is the case \
+             F42's predicate does not cover.",
             out.inert_gates
         );
     }

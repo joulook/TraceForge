@@ -2847,3 +2847,53 @@ fn cjm_decide_ord_refusal_line_through_pre_read() {
     assert_eq!(cjm_join_text(&mut a), cjm_join_text(&mut b));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// =========================================================================
+// Hiding (HIDING-DESIGN §5, JMC-REMAINING §12; the tester's): a receive that
+// read ⊥ leaves the exported word, and the reader still accepts `{"r":null}`.
+// =========================================================================
+
+/// `b` polls once (⊥ or `a`'s 0); `a` sends 0 to `b`. Derived: two lines, the ⊥
+/// one with `b`'s word empty and one count (`a`'s send sees none of `b`'s
+/// events). Failing direction: `{"r":null}` in `b`'s word (the old form).
+#[test]
+fn hiding_a_bottom_receive_leaves_the_exported_word() {
+    let dir = scratch("hiding-bottom");
+    let path = dir.join("bottom.jsonl");
+    let cc = small_cc(&["a", "b"], ConsType::FIFO);
+    let p: Entry = Arc::new(|| {
+        let b = named("b", || {
+            let _: Option<usize> = crate::recv_msg();
+        });
+        let tb = b.thread().id();
+        named("a", move || crate::send_msg(tb, 0usize));
+    });
+    let st = ex(&cc, &p, &header("hiding-bottom"), &path).unwrap();
+    let (_, lines) = read_jsonl(&path);
+    let got: BTreeSet<String> = lines.into_iter().collect();
+    let want: BTreeSet<String> = [
+        r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[{"s":0}],"b":[]},"counts":[0]}"#,
+        r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[{"s":0}],"b":[{"r":0}]},"counts":[0,1]}"#,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(got, want, "conformance: hiding: ⊥ in the word");
+    assert_eq!(st.lines, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Older files: a line holding `{"r":null}` is still read (normal form
+/// unchanged), and joins against itself.
+#[test]
+fn hiding_the_reader_still_accepts_r_null() {
+    let old = r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[{"s":0}],"b":[{"r":null}]},"counts":[0,0]}"#;
+    let names = ["a".to_owned(), "b".to_owned()];
+    assert_eq!(normal_line(old, &names).unwrap(), old);
+    let dir = scratch("hiding-rnull");
+    let spec = file(&dir, "spec.jsonl", AB, &[old]);
+    let imp = file(&dir, "impl.jsonl", AB, &[old]);
+    let r = join_ok(&spec, &imp);
+    assert!(r.uncovered.is_empty() && r.verdict == Verdict::Conforms, "conformance: {}", r.render());
+    let _ = std::fs::remove_dir_all(&dir);
+}
