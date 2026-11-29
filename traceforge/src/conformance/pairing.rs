@@ -42,14 +42,14 @@
 //! A file that cannot be read, or a header or line that is not a JSON object,
 //! is refused here as in the join.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::conformance::interchange::{parse_line, sorted_names, JoinError};
+use crate::conformance::interchange::{parse_line_n, sorted_names, JoinError, PreRead, ReadFile, SeenKeys};
 
 /// The largest count either reader accepts (JMC reads counts as `int`).
 const COUNT_MAX: u64 = (1 << 31) - 1;
@@ -138,11 +138,30 @@ pub struct ProgramSide {
 /// documentation). `Err` for a file that cannot be read, a header or line that
 /// is not a JSON object, or a header the reader refuses (with the reader's text).
 pub fn check_pairing(spec: &Path, imp: &Path, opts: PairingOpts) -> Result<PairingReport, JoinError> {
+    check_pairing_keep(spec, imp, opts, false).map(|(r, _)| r)
+}
+
+/// `CJ-MEM` (a): [`check_pairing`], and with `keep` (outside `--merge`) the
+/// two files as the join's reader reads them, when every line of both parsed:
+/// the join then reads neither file again. `None` when a line did not parse
+/// (the join's reader refuses it with its own text) or `keep` is false. Only
+/// meaningful when the report passed: a failed check refuses the join.
+pub fn check_pairing_keep(
+    spec: &Path,
+    imp: &Path,
+    opts: PairingOpts,
+    keep: bool,
+) -> Result<(PairingReport, Option<PreRead>), JoinError> {
+    let keep = keep && !opts.merge;
     let mut report = PairingReport::default();
-    let s = read_side(spec, opts, &mut report)?;
-    let i = read_side(imp, opts, &mut report)?;
+    let (s, sf) = read_side(spec, opts, &mut report, keep)?;
+    let (i, imf) = read_side(imp, opts, &mut report, keep)?;
     compare(&s, &i, true, &mut report);
-    Ok(report)
+    let pre = match (sf, imf) {
+        (Some(spec), Some(imp)) => Some(PreRead { spec, imp }),
+        _ => None,
+    };
+    Ok((report, pre))
 }
 
 /// The pairing check of `online --spec`: the specification file against the
@@ -158,7 +177,7 @@ pub fn check_pairing_program(
     opts: PairingOpts,
 ) -> Result<PairingReport, JoinError> {
     let mut report = PairingReport::default();
-    let s = read_side(spec, opts, &mut report)?;
+    let (s, _) = read_side(spec, opts, &mut report, false)?;
     let i = Side {
         visible: Some(program.visible.clone()),
         roles: Some(program.roles.clone()),
@@ -257,7 +276,8 @@ fn read_side(
     path: &Path,
     opts: PairingOpts,
     report: &mut PairingReport,
-) -> Result<Side, JoinError> {
+    keep: bool,
+) -> Result<(Side, Option<ReadFile>), JoinError> {
     let at = |line: Option<usize>, what: String| {
         JoinError(match line {
             Some(n) => format!("{}: line {n}: {what}", path.display()),
@@ -284,7 +304,7 @@ fn read_side(
     // A header the reader refuses stops the check with the reader's own
     // refusal: the file's rows and the other file are not checked, so no C13
     // warning follows from a file whose lines were never read.
-    crate::conformance::interchange::header_of(&first).map_err(|e| at(Some(1), e))?;
+    let head = crate::conformance::interchange::header_of(&first).map_err(|e| at(Some(1), e))?;
     // A list of strings, else `None` (malformed: the join's refusal).
     let names = |key: &str, report: &mut PairingReport| -> Option<Vec<String>> {
         let Some(Value::Array(items)) = h.get(key) else {
@@ -315,8 +335,14 @@ fn read_side(
     let sorted = sorted_names(out.visible.as_deref().unwrap_or(&[]));
 
     // The lines: C6, C10, C13, C18.
-    // Each line's key → the number of the first line with it.
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    // Each line's key → the number of the first line with it (`CJ-MEM` (c):
+    // kept lines' keys are not copied into it).
+    let mut seen = SeenKeys::default();
+    // `CJ-MEM` (a): the lines as the join's reader reads them, while every line
+    // has parsed (`kept_ok`).
+    let mut kept: Vec<(usize, String, crate::conformance::compact::CompactSummary)> = Vec::new();
+    let mut kept_ns: Vec<Option<u64>> = Vec::new();
+    let mut kept_ok = keep;
     let mut last: Option<(usize, String)> = None;
     for (k, l) in lines.enumerate() {
         let number = k + 2;
@@ -360,7 +386,7 @@ fn read_side(
             }
         }
         // C13 and C18 only from a line the reader accepts.
-        let parsed = parse_line(&l, &sorted).map(|(key, _)| key);
+        let parsed = parse_line_n(&l, &sorted);
         if parsed.is_ok() {
             if let Some(Value::Object(wm)) = m.get("words") {
                 for obs in wm.values().filter_map(Value::as_array) {
@@ -373,7 +399,16 @@ fn read_side(
             }
         }
         // C6, on the normal form when the line parses, else on its text.
-        let key = parsed.unwrap_or(l);
+        let (key, summary) = match parsed {
+            Ok((mut key, summary, n)) => {
+                key.shrink_to_fit();
+                (key, Some((summary, n)))
+            }
+            Err(_) => {
+                kept_ok = false;
+                (l, None)
+            }
+        };
         if opts.merge {
             if let Some((prev, pkey)) = &last {
                 match key.as_bytes().cmp(pkey.as_bytes()) {
@@ -389,13 +424,23 @@ fn read_side(
                 }
             }
             last = Some((number, key));
-        } else if let Some(prev) = seen.get(&key) {
+        } else if let Some(prev) = seen.check(&key, |i| (kept[i].0, kept[i].1.as_str())) {
             fail(report, "C6", format!("line {number} repeats line {prev}"));
         } else {
-            seen.insert(key, number);
+            match summary {
+                Some((summary, n)) if kept_ok => {
+                    if !seen.add_indexed(&key, kept.len()) {
+                        seen.add_owned(key.clone(), number);
+                    }
+                    kept.push((number, key, summary));
+                    kept_ns.push(n);
+                }
+                _ => seen.add_owned(key, number),
+            }
         }
     }
-    Ok(out)
+    let file = kept_ok.then(|| ReadFile { head, lines: kept, ns: kept_ns });
+    Ok((out, file))
 }
 
 /// Records every tag of `v` with its arity, and warns about tags that name an

@@ -453,3 +453,51 @@ fn a_refused_header_stops_the_check_with_the_readers_text() {
         }
     }
 }
+
+/// Added by the tester (feat/cj-mem, gate cjmem-01, optional). The order of the refusals with
+/// `--witness-dir` naming a non-empty directory, now that the check's reading is handed to the
+/// join (`CJ-MEM` (a)): a pair with a warning prints the warning, then the witness directory's
+/// refusal (the check's reading is not used); a failing pair is refused by the check, the
+/// directory unmentioned; a pair whose line the reader refuses (no reading kept) is refused for
+/// the directory, before the reader. Each against `--no-pairing-check`, with and without --decide.
+#[test]
+fn cjm_witness_dir_refusal_comes_after_the_check() {
+    let dir = scratch();
+    let wd = dir.join("witness");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::write(wd.join("occupied"), "x").unwrap();
+    let wds = wd.to_str().unwrap();
+    let all = cases();
+    let by = |n: &str| all.iter().find(|c| c.name == n).unwrap_or_else(|| panic!("{n}"));
+    for flags in [vec![], vec!["--decide"]] {
+        for name in ["c13-spec-only-tag", "c6-repeated-line", "malformed-tagged-line"] {
+            let c = by(name);
+            let (s, i) = files(&dir, c);
+            let mut a: Vec<&str> = flags.clone();
+            a.extend(["--witness-dir", wds, s.to_str().unwrap(), i.to_str().unwrap()]);
+            let (o, e, code) = conf_join(&a);
+            let mut n = vec!["--no-pairing-check"];
+            n.extend(a.iter());
+            let (o2, e2, code2) = conf_join(&n);
+            assert_eq!((code, code2), (2, 2), "{name} {flags:?}");
+            assert!(e2.starts_with("conf-join: refused: ") && e2.contains("the witness directory is not empty"),
+                "{name} {flags:?}: {e2}");
+            assert_eq!(e2.lines().count(), 1, "{name} {flags:?}: {e2}");
+            assert_eq!(shape(&o), shape(&o2), "{name} {flags:?}: the refused block");
+            match name {
+                "c6-repeated-line" => assert_eq!(e, format!(concat!(
+                    "conf-join: pairing: C6: {}: line 3 repeats line 2\n",
+                    "conf-join: refused: the pairing check failed (1 checks; --no-pairing-check skips it)\n"),
+                    i.display()), "{name} {flags:?}"),
+                _ => {
+                    let warn: String = e.lines().filter(|l| l.starts_with("conf-join: pairing: warning: "))
+                        .map(|l| format!("{l}\n")).collect();
+                    assert_eq!(warn.lines().count(), 1, "{name} {flags:?}: {e}");
+                    assert_eq!(e, format!("{warn}{e2}"), "{name} {flags:?}");
+                }
+            }
+        }
+    }
+    // The directory was not touched.
+    assert_eq!(std::fs::read_dir(&wd).unwrap().count(), 1);
+}

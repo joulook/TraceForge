@@ -1610,6 +1610,21 @@ impl SetIndex {
         self.store(s.hash, si, std::borrow::Cow::Borrowed(&s.ord), 1)
     }
 
+    /// `CJ-MEM` (d): [`Self::insert`] with the signature moved in, not cloned
+    /// (`slot_for_owned`, as `absorb_by_move` resolves a flushed slot): the
+    /// same outcome, id, seq and counters; a signature whose slot exists is
+    /// dropped. The order is borrowed, as `insert`'s.
+    pub(crate) fn insert_sig_owned(
+        &mut self,
+        hash: SigHash,
+        sig: Sig,
+        sig_est: usize,
+        ord: &OrdCounts,
+    ) -> (SigId, Inserted) {
+        let si = self.slot_for_owned(hash, sig, sig_est);
+        self.store(hash, si, std::borrow::Cow::Borrowed(ord), 1)
+    }
+
     /// The store step shared by `insert` and `absorb_by_move` (`SVERIFY-P`
     /// I3-4): the duplicate check by the slot's map (a counting set advances
     /// the held order's multiplicity by `count`), else the order stored once

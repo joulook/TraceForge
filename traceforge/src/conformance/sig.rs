@@ -293,8 +293,9 @@ pub(crate) fn with_test_key(key: fn(&Sig) -> u64, run: impl FnOnce()) {
 }
 
 // The fixed EI-0.2 set: i8–i128, u8–u128, isize, usize, bool, char, String,
-// and Option<T>, Vec<T>, (T, U), (T, U, V) of those scalars, without nesting.
-// Floats, &str, (), DecVal and every other user type are deliberately excluded.
+// and Option<T>, Vec<T>, (T, U), (T, U, V) of those scalars, without nesting,
+// and DecVal (a file's decoded value; its Hash is its string's, as its ==).
+// Floats, &str, () and every other user type are deliberately excluded.
 // TypeId selects a concrete downcast; neither rendering nor type_name is read.
 type ValueHash = fn(&dyn std::any::Any, &mut DefaultHasher);
 
@@ -336,6 +337,8 @@ fn value_hashers() -> &'static HashMap<std::any::TypeId, ValueHash> {
     HASHERS.get_or_init(|| {
         let mut map = HashMap::new();
         scalars!(firsts, map);
+        // A file's decoded values (`conf-join`, the decided post-pass).
+        add::<crate::conformance::interchange::DecVal>(&mut map);
         map
     })
 }
@@ -343,8 +346,9 @@ fn value_hashers() -> &'static HashMap<std::any::TypeId, ValueHash> {
 impl Sig {
     /// Equality-compatible second-level key, using fixed-key DefaultHasher.
     /// Hashes i8–i128, u8–u128, isize, usize, bool, char, String, and Option<T>,
-    /// Vec<T>, (T, U), (T, U, V) of those scalars only (no nested containers).
-    /// Floats, &str, (), DecVal and all other types are outside this fixed set.
+    /// Vec<T>, (T, U), (T, U, V) of those scalars only (no nested containers),
+    /// and DecVal (a file's decoded value). Floats, &str, () and all other
+    /// types are outside this fixed set.
     /// Unsupported values contribute only a constant. The shape hash and all
     /// slot/order identities remain unchanged; byte estimates exclude the maps.
     pub(crate) fn value_key(&self) -> u64 {

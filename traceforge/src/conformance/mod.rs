@@ -389,13 +389,13 @@ pub use interchange::{
 };
 pub use decide::DEFAULT_DECIDE_BUDGET;
 pub use pairing::{
-    check_pairing, check_pairing_program, PairingItem, PairingOpts, PairingReport, ProgramSide,
+    check_pairing, check_pairing_keep, check_pairing_program, PairingItem, PairingOpts, PairingReport, ProgramSide,
 };
 pub use shape::{declare, Shape, ShapeFn, SummaryShape};
 /// `#[derive(SummaryShape)]`: see [`SummaryShape`].
 pub use traceforge_macros::SummaryShape;
 pub use witness_join::{check_witness_dir, write_join_witnesses, WitnessJoinOpts};
-pub use interchange::{conf_join_decide, conf_join_merge_decide};
+pub use interchange::{conf_join_decide, conf_join_merge_decide, conf_join_pre, PreRead};
 
 use std::sync::Arc;
 
