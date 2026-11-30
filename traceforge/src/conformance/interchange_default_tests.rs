@@ -2897,3 +2897,964 @@ fn hiding_the_reader_still_accepts_r_null() {
     assert!(r.uncovered.is_empty() && r.verdict == Verdict::Conforms, "conformance: {}", r.render());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Added by the tester (feat/pairing-oneparse, `ONE-PARSE`).
+// ---------------------------------------------------------------------------
+
+/// The pairing check before `ONE-PARSE`: `pairing.rs` at e228278, copied
+/// verbatim but for its module documentation (the oracle of the differential
+/// tests below). Its `read_side` parses every line with `serde_json`, runs C10
+/// on the raw `counts` and `words`, calls `parse_line_n`, and walks the tags
+/// of an accepted line (C13, C13u, C18). One change: `walk` is `pub(super)`.
+#[allow(dead_code)]
+mod op_old {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::path::Path;
+
+    use serde_json::Value;
+
+    use crate::conformance::interchange::{parse_line_n, sorted_names, JoinError, PreRead, ReadFile, SeenKeys};
+
+    /// The largest count either reader accepts (JMC reads counts as `int`).
+    const COUNT_MAX: u64 = (1 << 31) - 1;
+    /// The largest count `--decide` classifies.
+    const DECIDE_COUNT_MAX: u64 = u16::MAX as u64;
+    /// The longest word, in events, whose counts stay within [`COUNT_MAX`].
+    const WORD_MAX: u64 = COUNT_MAX;
+
+    /// How the files will be joined, which decides the C6 and C10 rules.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct PairingOpts {
+        /// `--merge`: the lines must be in byte order.
+        pub merge: bool,
+        /// `--decide`: a count above 65535 is warned about.
+        pub decide: bool,
+    }
+
+    /// One failed or warned row.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PairingItem {
+        /// The contract row, `C2` … `C18` (`C13u` included).
+        pub row: &'static str,
+        pub what: String,
+    }
+
+    /// The check's result: the failures (the join must not run) and the warnings
+    /// (it may).
+    #[derive(Clone, Debug, Default)]
+    pub struct PairingReport {
+        pub failures: Vec<PairingItem>,
+        pub warnings: Vec<PairingItem>,
+    }
+
+    impl PairingReport {
+        pub fn passed(&self) -> bool {
+            self.failures.is_empty()
+        }
+
+        /// One line per failure, then one per warning, then the outcome:
+        /// `pairing: C<n>: …`, `pairing: warning: C<n>: …`, `pairing: ok` or
+        /// `pairing: failed (<k> checks)`.
+        pub fn render(&self) -> String {
+            let mut out = String::new();
+            for f in &self.failures {
+                out.push_str(&format!("pairing: {}: {}\n", f.row, f.what));
+            }
+            for w in &self.warnings {
+                out.push_str(&format!("pairing: warning: {}: {}\n", w.row, w.what));
+            }
+            if self.passed() {
+                out.push_str("pairing: ok\n");
+            } else {
+                out.push_str(&format!("pairing: failed ({} checks)\n", self.failures.len()));
+            }
+            out
+        }
+    }
+
+    /// What one file contributes to the check.
+    struct Side {
+        visible: Option<Vec<String>>,
+        roles: Option<Vec<String>>,
+        model: Option<String>,
+        enumeration: Option<String>,
+        /// Tag → the field arities it is used with.
+        tags: BTreeMap<String, BTreeSet<usize>>,
+        /// Whether `tags` is the side's: false for a program, whose tags are known
+        /// only from the values it sends.
+        tags_known: bool,
+    }
+
+    /// The program side of `online --spec`'s pairing check: what the run would
+    /// write in its own header.
+    #[derive(Clone, Debug)]
+    pub struct ProgramSide {
+        /// The visible role names, byte-sorted.
+        pub visible: Vec<String>,
+        /// The visible names and the payload's role names, byte-sorted.
+        pub roles: Vec<String>,
+        /// The run's model, `None` when it has no summary-format name (the run
+        /// refuses that itself).
+        pub model: Option<String>,
+    }
+
+    /// Verifies the pairing restrictions of `spec` and `imp` (see the module
+    /// documentation). `Err` for a file that cannot be read, a header or line that
+    /// is not a JSON object, or a header the reader refuses (with the reader's text).
+    pub fn check_pairing(spec: &Path, imp: &Path, opts: PairingOpts) -> Result<PairingReport, JoinError> {
+        check_pairing_keep(spec, imp, opts, false).map(|(r, _)| r)
+    }
+
+    /// `CJ-MEM` (a): [`check_pairing`], and with `keep` (outside `--merge`) the
+    /// two files as the join's reader reads them, when every line of both parsed:
+    /// the join then reads neither file again. `None` when a line did not parse
+    /// (the join's reader refuses it with its own text) or `keep` is false. Only
+    /// meaningful when the report passed: a failed check refuses the join.
+    pub fn check_pairing_keep(
+        spec: &Path,
+        imp: &Path,
+        opts: PairingOpts,
+        keep: bool,
+    ) -> Result<(PairingReport, Option<PreRead>), JoinError> {
+        let keep = keep && !opts.merge;
+        let mut report = PairingReport::default();
+        let (s, sf) = read_side(spec, opts, &mut report, keep)?;
+        let (i, imf) = read_side(imp, opts, &mut report, keep)?;
+        unit_fields(&s, "specification", &mut report);
+        unit_fields(&i, "implementation", &mut report);
+        compare(&s, &i, true, &mut report);
+        let pre = match (sf, imf) {
+            (Some(spec), Some(imp)) => Some(PreRead { spec, imp }),
+            _ => None,
+        };
+        Ok((report, pre))
+    }
+
+    /// The pairing check of `online --spec`: the specification file against the
+    /// program that will run (see the module documentation). The rows are those of
+    /// [`check_pairing`] with the program in the implementation's place, except
+    /// two: C3 checks only that the models are equal, since the online check runs
+    /// under every model it can name (`cd` included), not only a join's; and C13
+    /// and C13u are not checked and give no warning, since a program's tags and arities are
+    /// known only from the values it sends. `Err` as for [`check_pairing`].
+    pub fn check_pairing_program(
+        spec: &Path,
+        program: &ProgramSide,
+        opts: PairingOpts,
+    ) -> Result<PairingReport, JoinError> {
+        let mut report = PairingReport::default();
+        let (s, _) = read_side(spec, opts, &mut report, false)?;
+        let i = Side {
+            visible: Some(program.visible.clone()),
+            roles: Some(program.roles.clone()),
+            model: program.model.clone(),
+            enumeration: None,
+            tags: BTreeMap::new(),
+            tags_known: false,
+        };
+        compare(&s, &i, false, &mut report);
+        Ok(report)
+    }
+
+    /// The rows that compare the two sides: C2's equality, C3, C4 and C13. `join`:
+    /// the models must also be ones a join supports.
+    fn compare(s: &Side, i: &Side, join: bool, report: &mut PairingReport) {
+        let fail = |r: &mut PairingReport, row, what: String| r.failures.push(PairingItem { row, what });
+
+        // C2: equal lists (each list's own order was checked while reading).
+        if let (Some(a), Some(b)) = (&s.visible, &i.visible) {
+            if a != b {
+                fail(report, "C2", format!("the two `visible` lists differ: {a:?} and {b:?}"));
+            }
+        }
+        if let (Some(a), Some(b)) = (&s.roles, &i.roles) {
+            if a != b {
+                fail(report, "C2", format!("the two `roles` lists differ: {a:?} and {b:?}"));
+            }
+        }
+        // C3.
+        match (&s.model, &i.model) {
+            (Some(a), Some(b)) => {
+                if a != b {
+                    fail(report, "C3", format!("the two models differ: {a} and {b}"));
+                }
+                for (m, side) in [(a, "specification"), (b, "implementation")].into_iter().filter(|_| join) {
+                    if m != "p2p" && m != "asyn" {
+                        fail(
+                            report,
+                            "C3",
+                            format!("the {side}'s model `{m}` is not supported for a join (p2p or asyn)"),
+                        );
+                    }
+                }
+            }
+            // A missing model is the join's refusal.
+            _ => {}
+        }
+        // C4.
+        match s.enumeration.as_deref() {
+            Some("complete") => {}
+            Some(e) => fail(report, "C4", format!("the specification is `{e}`, not `complete`")),
+            // A missing enumeration is the join's refusal.
+            None => {}
+        }
+        // C13, when both sides' tags are known.
+        if !s.tags_known || !i.tags_known {
+            return;
+        }
+        for (tag, sa) in &s.tags {
+            match i.tags.get(tag) {
+                Some(ia) if ia != sa => {
+                    let t = crate::conformance::interchange::json_string(tag);
+                    let mixed = match (mixed(sa), mixed(ia)) {
+                        (true, true) => Some("the specification and the implementation"),
+                        (true, false) => Some("the specification"),
+                        (false, true) => Some("the implementation"),
+                        (false, false) => None,
+                    };
+                    let suffix = mixed
+                        .map(|side| format!("; {t} is used with and without fields in {side} (C13u)"))
+                        .unwrap_or_default();
+                    fail(
+                        report,
+                        "C13",
+                        format!(
+                            "the tag {t} has the field arities {sa:?} in the specification and {ia:?} \
+                             in the implementation{suffix}"
+                        ),
+                    )
+                }
+                Some(_) => {}
+                None => report.warnings.push(PairingItem {
+                    row: "C13",
+                    what: format!(
+                        "the tag {} (arities {sa:?}) occurs only in the specification; the \
+                         implementation never sends it, which the join does not count against it",
+                        crate::conformance::interchange::json_string(tag)
+                    ),
+                }),
+            }
+        }
+        for (tag, ia) in &i.tags {
+            if !s.tags.contains_key(tag) {
+                report.warnings.push(PairingItem {
+                    row: "C13",
+                    what: format!(
+                        "the tag {} (arities {ia:?}) occurs only in the implementation; the join \
+                         reports the lines that carry it as uncovered",
+                        crate::conformance::interchange::json_string(tag)
+                    ),
+                });
+            }
+        }
+    }
+
+    /// Whether an arity set holds 0 together with a positive arity (C13u).
+    fn mixed(arities: &BTreeSet<usize>) -> bool {
+        arities.contains(&0) && arities.iter().any(|&a| a > 0)
+    }
+
+    /// C13u on one file: a warning per tag written both with and without fields
+    /// (SPEC.md §4's encoded-name rule), `side` naming the file's role.
+    fn unit_fields(side: &Side, name: &str, report: &mut PairingReport) {
+        for (tag, arities) in side.tags.iter().filter(|(_, a)| mixed(a)) {
+            report.warnings.push(PairingItem {
+                row: "C13u",
+                what: format!(
+                    "the tag {} has the field arities {arities:?} in the {name}: one encoded name is \
+                     written both with and without fields, which §4 forbids; rename one of the elements",
+                    crate::conformance::interchange::json_string(tag)
+                ),
+            });
+        }
+    }
+
+    fn read_side(
+        path: &Path,
+        opts: PairingOpts,
+        report: &mut PairingReport,
+        keep: bool,
+    ) -> Result<(Side, Option<ReadFile>), JoinError> {
+        let at = |line: Option<usize>, what: String| {
+            JoinError(match line {
+                Some(n) => format!("{}: line {n}: {what}", path.display()),
+                None => format!("{}: {what}", path.display()),
+            })
+        };
+        let file = fs::File::open(path).map_err(|e| at(None, e.to_string()))?;
+        let mut lines = BufReader::new(file).lines();
+        let first = match lines.next() {
+            Some(l) => l.map_err(|e| at(None, e.to_string()))?,
+            None => return Err(at(None, "the file is empty".into())),
+        };
+        let head: Value =
+            serde_json::from_str(&first).map_err(|e| at(Some(1), format!("the header is not JSON: {e}")))?;
+        let Value::Object(h) = head else {
+            return Err(at(Some(1), "the header is not a JSON object".into()));
+        };
+        let fail = |r: &mut PairingReport, row, what: String| {
+            r.failures.push(PairingItem { row, what: format!("{}: {what}", path.display()) })
+        };
+        let warn = |r: &mut PairingReport, row, what: String| {
+            r.warnings.push(PairingItem { row, what: format!("{}: {what}", path.display()) })
+        };
+        // A header the reader refuses stops the check with the reader's own
+        // refusal: the file's rows and the other file are not checked, so no C13
+        // warning follows from a file whose lines were never read.
+        let head = crate::conformance::interchange::header_of(&first).map_err(|e| at(Some(1), e))?;
+        // A list of strings, else `None` (malformed: the join's refusal).
+        let names = |key: &str, report: &mut PairingReport| -> Option<Vec<String>> {
+            let Some(Value::Array(items)) = h.get(key) else {
+                return None;
+            };
+            let out: Option<Vec<String>> = items.iter().map(|x| x.as_str().map(str::to_owned)).collect();
+            let out = out?;
+            if out.windows(2).any(|w| w[0].as_bytes() >= w[1].as_bytes()) {
+                fail(
+                    report,
+                    "C2",
+                    format!("line 1: the `{key}` list {out:?} is not byte-sorted with distinct names"),
+                );
+            }
+            Some(out)
+        };
+        let visible = names("visible", report);
+        let roles = names("roles", report);
+        let string = |k: &str| h.get(k).and_then(Value::as_str).map(str::to_owned);
+        let mut out = Side {
+            visible,
+            roles,
+            model: string("model"),
+            enumeration: string("enumeration"),
+            tags: BTreeMap::new(),
+            tags_known: true,
+        };
+        let sorted = sorted_names(out.visible.as_deref().unwrap_or(&[]));
+
+        // The lines: C6, C10, C13 and C13u (their tags), C18.
+        // Each line's key → the number of the first line with it (`CJ-MEM` (c):
+        // kept lines' keys are not copied into it).
+        let mut seen = SeenKeys::default();
+        // `CJ-MEM` (a): the lines as the join's reader reads them, while every line
+        // has parsed (`kept_ok`).
+        let mut kept: Vec<(usize, String, crate::conformance::compact::CompactSummary)> = Vec::new();
+        let mut kept_ns: Vec<Option<u64>> = Vec::new();
+        let mut kept_ok = keep;
+        let mut last: Option<(usize, String)> = None;
+        for (k, l) in lines.enumerate() {
+            let number = k + 2;
+            let l = l.map_err(|e| at(Some(number), e.to_string()))?;
+            let v: Value = serde_json::from_str(&l).map_err(|e| at(Some(number), format!("not JSON: {e}")))?;
+            let Value::Object(m) = &v else {
+                return Err(at(Some(number), "the line is not a JSON object".into()));
+            };
+            // C10.
+            if let Some(Value::Array(cs)) = m.get("counts") {
+                if let Some(c) = cs.iter().filter_map(Value::as_u64).find(|&c| c > COUNT_MAX) {
+                    fail(
+                        report,
+                        "C10",
+                        format!("line {number}: the count {c} is out of bounds (both readers accept counts up to 2^31-1)"),
+                    );
+                } else if let Some(c) =
+                    cs.iter().filter_map(Value::as_u64).find(|&c| opts.decide && c > DECIDE_COUNT_MAX)
+                {
+                    warn(
+                        report,
+                        "C10",
+                        format!(
+                            "line {number}: the count {c} exceeds 65535; --decide refuses the join if it \
+                             classifies this line"
+                        ),
+                    );
+                }
+            }
+            if let Some(Value::Object(wm)) = m.get("words") {
+                for (n, w) in wm {
+                    if let Value::Array(obs) = w {
+                        if obs.len() as u64 > WORD_MAX {
+                            fail(
+                                report,
+                                "C10",
+                                format!("line {number}: the word of `{n}` has {} events (at most 2^31-1)", obs.len()),
+                            );
+                        }
+                    }
+                }
+            }
+            // C13, C13u and C18 only from a line the reader accepts.
+            let parsed = parse_line_n(&l, &sorted);
+            if parsed.is_ok() {
+                if let Some(Value::Object(wm)) = m.get("words") {
+                    for obs in wm.values().filter_map(Value::as_array) {
+                        for x in obs.iter().filter_map(Value::as_object).flat_map(|om| om.values()) {
+                            walk(x, &mut out.tags, &mut |what| {
+                                warn(report, "C18", format!("line {number}: {what}"))
+                            });
+                        }
+                    }
+                }
+            }
+            // C6, on the normal form when the line parses, else on its text.
+            let (key, summary) = match parsed {
+                Ok((mut key, summary, n)) => {
+                    key.shrink_to_fit();
+                    (key, Some((summary, n)))
+                }
+                Err(_) => {
+                    kept_ok = false;
+                    (l, None)
+                }
+            };
+            if opts.merge {
+                if let Some((prev, pkey)) = &last {
+                    match key.as_bytes().cmp(pkey.as_bytes()) {
+                        std::cmp::Ordering::Equal => {
+                            fail(report, "C6", format!("line {number} repeats line {prev}"))
+                        }
+                        std::cmp::Ordering::Less => fail(
+                            report,
+                            "C6",
+                            format!("line {number} precedes line {prev} in byte order (--merge needs sorted files)"),
+                        ),
+                        std::cmp::Ordering::Greater => {}
+                    }
+                }
+                last = Some((number, key));
+            } else if let Some(prev) = seen.check(&key, |i| (kept[i].0, kept[i].1.as_str())) {
+                fail(report, "C6", format!("line {number} repeats line {prev}"));
+            } else {
+                match summary {
+                    Some((summary, n)) if kept_ok => {
+                        if !seen.add_indexed(&key, kept.len()) {
+                            seen.add_owned(key.clone(), number);
+                        }
+                        kept.push((number, key, summary));
+                        kept_ns.push(n);
+                    }
+                    _ => seen.add_owned(key, number),
+                }
+            }
+        }
+        let file = kept_ok.then(|| ReadFile { head, lines: kept, ns: kept_ns });
+        Ok((out, file))
+    }
+
+    /// Records every tag of `v` with its arity, and warns about tags that name an
+    /// identity type (C18).
+    pub(super) fn walk(v: &Value, tags: &mut BTreeMap<String, BTreeSet<usize>>, c18: &mut dyn FnMut(String)) {
+        match v {
+            Value::Array(items) => {
+                for x in items {
+                    walk(x, tags, c18);
+                }
+            }
+            Value::Object(m) => {
+                if let (Some(Value::String(t)), Some(Value::Array(f))) = (m.get("t"), m.get("f")) {
+                    if t == "ThreadId" || t == "Tid" {
+                        c18(format!(
+                            "a value is tagged {}, the name of an identity type; if it is a process \
+                             identity, the programs must send its role name instead",
+                            crate::conformance::interchange::json_string(t)
+                        ));
+                    }
+                    tags.entry(t.clone()).or_default().insert(f.len());
+                    for x in f {
+                        walk(x, tags, c18);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+/// `{"t":T,"f":[fields]}`.
+fn op_tv(t: &str, fields: &[&str]) -> String {
+    format!(r#"{{"t":{},"f":[{}]}}"#, crate::conformance::interchange::json_string(t), fields.join(","))
+}
+fn op_s(v: &str) -> String {
+    format!(r#"{{"s":{v}}}"#)
+}
+fn op_r(v: &str) -> String {
+    format!(r#"{{"r":{v}}}"#)
+}
+/// A line over `a`, `b` (the `AB` header) in the writers' form: the two
+/// words' observations and the counts, as given.
+fn op_line(a: &[String], b: &[String], counts: &[u64]) -> String {
+    let cs: Vec<String> = counts.iter().map(u64::to_string).collect();
+    format!(
+        r#"{{"statuses":{{"a":"done","b":"done"}},"words":{{"a":[{}],"b":[{}]}},"counts":[{}]}}"#,
+        a.join(","),
+        b.join(","),
+        cs.join(",")
+    )
+}
+
+/// `check_pairing` and `check_pairing_keep` (keep true) on `sp`, `ip` against
+/// the old check (`op_old`): the same report text or the same refusal; with
+/// keep, the same report, a `PreRead` exactly when the old check gives one
+/// (never under `--merge`), equal to `read_file` and to the old `PreRead`.
+/// Returns the report text (`ERR <refusal>` for a refusal).
+fn op_both(what: &str, sp: &Path, ip: &Path, merge: bool, decide: bool) -> String {
+    use crate::conformance::interchange::JoinError;
+    use crate::conformance::pairing::{check_pairing, check_pairing_keep, PairingOpts};
+    let text = |r: Result<String, JoinError>| match r {
+        Ok(s) => s,
+        Err(e) => format!("ERR {}", e.0),
+    };
+    let what = format!("{what} merge={merge} decide={decide}");
+    let new = text(check_pairing(sp, ip, PairingOpts { merge, decide }).map(|r| r.render()));
+    let old = text(op_old::check_pairing(sp, ip, op_old::PairingOpts { merge, decide }).map(|r| r.render()));
+    assert_eq!(new, old, "conformance: ONE-PARSE: {what}: the report");
+    let kn = check_pairing_keep(sp, ip, PairingOpts { merge, decide }, true);
+    let ko = op_old::check_pairing_keep(sp, ip, op_old::PairingOpts { merge, decide }, true);
+    match (kn, ko) {
+        (Ok((rn, pn)), Ok((ro, po))) => {
+            assert_eq!(rn.render(), new, "conformance: ONE-PARSE: {what}: keep's report");
+            assert_eq!(ro.render(), new, "conformance: ONE-PARSE: {what}: the old keep's report");
+            assert_eq!(pn.is_some(), po.is_some(), "conformance: ONE-PARSE: {what}: a PreRead");
+            assert!(!merge || pn.is_none(), "conformance: ONE-PARSE: {what}: no PreRead under --merge");
+            if let (Some(pn), Some(po)) = (pn, po) {
+                cjm_same_file(&what, &pn.spec, sp);
+                cjm_same_file(&what, &pn.imp, ip);
+                assert_eq!(cjm_render(&Ok(pn.spec)), cjm_render(&Ok(po.spec)), "conformance: ONE-PARSE: {what}: spec PreRead");
+                assert_eq!(cjm_render(&Ok(pn.imp)), cjm_render(&Ok(po.imp)), "conformance: ONE-PARSE: {what}: impl PreRead");
+            }
+        }
+        (Err(a), Err(b)) => {
+            assert_eq!(a.0, b.0, "conformance: ONE-PARSE: {what}: keep's refusal");
+            assert_eq!(format!("ERR {}", a.0), new, "conformance: ONE-PARSE: {what}: keep's refusal");
+        }
+        (a, b) => panic!(
+            "conformance: ONE-PARSE: {what}: keep: new {:?}, old {:?}",
+            a.map(|x| x.0.render()),
+            b.map(|x| x.0.render())
+        ),
+    }
+    new
+}
+
+/// Added by the tester (feat/pairing-oneparse, `ONE-PARSE`). The pairing
+/// report against the old check (`op_old`, e228278's `pairing.rs`) on crafted
+/// pairs under `AB`, for each of plain, `--merge`, `--decide` and both (and
+/// `check_pairing_keep`'s `PreRead`, see `op_both`); and, for each pair, the
+/// plain and `--decide` reports derived by hand from the old code
+/// (e228278 pairing.rs:392-437 C10 on the raw line, then :438-449 C13/C18
+/// only for a line `parse_line_n` accepts, walking words in map (byte) order,
+/// each value pre-order :487-511; :146-180 the order of the rows: spec, impl,
+/// C13u spec, C13u impl, compare). Cases: C18 tags nested in fields and
+/// lists, several per line, in both words; a word of 65536 events (U32
+/// counts) whose count 65536 warns under `--decide` before the line's C18; a
+/// word of 300 (U16); lines refused after some tags were reported (at the
+/// first observation, a later one, inside nested fields, in the second word,
+/// after the whole parse: the writers' form and a count above the word);
+/// a tag first seen in a refused line, then accepted; a known arity-1 tag
+/// given arity 0 (and a new tag given two arities, one twice) in a refused
+/// line; C10 on refused lines' raw counts; a line that is not JSON and one
+/// that is not an object, on either side. Failing directions: a refused
+/// line's tags kept (C13/C13u move, a spec-only warning appears), C18 from a
+/// refused line, C18 before C10, a tag in a list missed, post-order tags.
+#[test]
+fn op_pairing_report_equals_the_old_check() {
+    let dir = scratch("op-pairing");
+    let thr1 = op_tv("ThreadId", &["1"]);
+    let tid0 = op_tv("Tid", &[]);
+    let tid2 = op_tv("Tid", &["2"]);
+    // Accepted lines.
+    let c18_line = op_line(&[op_s(&op_tv("M", &[&thr1, &format!("[{tid0}]")]))], &[op_r(&tid2)], &[0, 1]);
+    let multi = op_line(
+        &[op_s(&op_tv("Tid", &["9"])), op_s(&format!("[{},5]", op_tv("ThreadId", &[])))],
+        &[],
+        &[0, 0],
+    );
+    let zed = op_line(&[op_s(&op_tv("Zed", &["1"]))], &[op_r("1")], &[0, 1]);
+    let okl = op_line(&[op_s(&op_tv("Acq", &["0"]))], &[op_r(&op_tv("Acq", &["0"]))], &[0, 1]);
+    let tid1 = op_line(&[op_s(&op_tv("Tid", &["1"]))], &[op_r("1")], &[0, 1]);
+    let s1 = op_line(&[op_s(&op_tv("S", &["1"]))], &[op_r("1")], &[0, 1]);
+    let ak = op_line(&[op_s(&op_tv("K", &["3", "4"]))], &[op_r("1")], &[0, 1]);
+    // 65536 sends, then a receive after all of them: U32 counts, the count 65536.
+    let big = {
+        let mut cs = vec![0u64; 65536];
+        cs.push(65536);
+        op_line(&vec![op_s("1"); 65536], &[op_r(&op_tv("W", &[&tid0]))], &cs)
+    };
+    let mid = {
+        let mut cs = vec![0u64; 300];
+        cs.push(300);
+        op_line(&vec![op_s("2"); 300], &[op_r("2")], &cs)
+    };
+    // Refused lines, each after some of its tags were reported.
+    let r1 = op_line(&[op_s(&op_tv("X", &["1", "null"]))], &[op_r("1")], &[0, 1]);
+    let r2 = op_line(
+        &[op_s(&op_tv("Y", &[])), op_s(&op_tv("Z", &[&op_tv("W", &[&tid0]), "1.5"]))],
+        &[],
+        &[0, 0],
+    );
+    let r2b = op_line(&[op_s(&thr1)], &[op_r(&op_tv("P", &[&op_tv("Q", &["null"])]))], &[0, 1]);
+    let r3a = c18_line.replace("\"counts\":[0,1]", "\"counts\": [0,1]");
+    let r3b = op_line(&[op_s(&thr1)], &[op_r(&tid2)], &[0, 2147483648]);
+    let r4 = op_line(
+        &[op_s(&format!("[{},{},{},{}]", op_tv("S", &[]), op_tv("N", &[]), op_tv("N", &["7"]), op_tv("N", &[])))],
+        &[op_r("null")],
+        &[0, 5],
+    );
+    let rk = op_line(&[op_s(&format!("[{},{}]", op_tv("K", &["1", "2"]), op_tv("K", &[])))], &[op_r("1")], &[0, 9]);
+    let rk0 = op_line(&[op_s(&op_tv("K", &[]))], &[op_r("1")], &[0, 9]);
+    let rc1 = r#"{"counts":["x",70000,2147483648,-1]}"#.to_owned();
+    let rc2 = r#"{"counts":[-5,70000,3]}"#.to_owned();
+    let rc3 = r#"{"counts":[18446744073709551616,70000]}"#.to_owned();
+    let rc4 = r#"{"statuses":{},"words":{"a":[1,2,3],"b":{}},"counts":[65536]}"#.to_owned();
+    // Every accepted line is accepted and every refused one refused.
+    {
+        use crate::conformance::interchange::parse_line_n;
+        let names = ["a".to_owned(), "b".to_owned()];
+        for l in [&c18_line, &multi, &zed, &okl, &tid1, &s1, &ak, &big, &mid] {
+            assert!(parse_line_n(l, &names).is_ok(), "conformance: ONE-PARSE: accepted: {:.200}", l);
+        }
+        for l in [&r1, &r2, &r2b, &r3a, &r3b, &r4, &rk, &rk0, &rc1, &rc2, &rc3, &rc4] {
+            assert!(parse_line_n(l, &names).is_err(), "conformance: ONE-PARSE: refused: {l}");
+        }
+    }
+    let c18 = |n: usize, t: &str| {
+        format!(
+            "pairing: warning: C18: {{F}}: line {n}: a value is tagged \"{t}\", the name of an identity type; \
+             if it is a process identity, the programs must send its role name instead\n"
+        )
+    };
+    let c13u = |t: &str, ar: &str, side: &str| {
+        format!(
+            "pairing: warning: C13u: the tag \"{t}\" has the field arities {ar} in the {side}: one encoded name is \
+             written both with and without fields, which §4 forbids; rename one of the elements\n"
+        )
+    };
+    let impl_only = |t: &str, ar: &str| {
+        format!(
+            "pairing: warning: C13: the tag \"{t}\" (arities {ar}) occurs only in the implementation; the join \
+             reports the lines that carry it as uncovered\n"
+        )
+    };
+    let c10_warn = |n: usize, c: u64| {
+        format!(
+            "pairing: warning: C10: {{F}}: line {n}: the count {c} exceeds 65535; --decide refuses the join if it \
+             classifies this line\n"
+        )
+    };
+    let c10_fail = |n: usize, c: u64| {
+        format!("pairing: C10: {{F}}: line {n}: the count {c} is out of bounds (both readers accept counts up to 2^31-1)\n")
+    };
+    let sp = |x: String| x.replace("{F}", "{S}");
+    let ip = |x: String| x.replace("{F}", "{I}");
+    // (name, spec lines, impl lines, plain report, --decide report); `{S}`,
+    // `{I}` the files; `None` for --decide: as plain.
+    let c18_report = [
+        "pairing: C13: the tag \"ThreadId\" has the field arities {0, 1} in the specification and {1} in the \
+         implementation; \"ThreadId\" is used with and without fields in the specification (C13u)\n"
+            .to_owned(),
+        sp(c18(2, "ThreadId")),
+        sp(c18(2, "Tid")),
+        sp(c18(2, "Tid")),
+        sp(c18(3, "Tid")),
+        sp(c18(3, "ThreadId")),
+        ip(c18(2, "ThreadId")),
+        ip(c18(2, "Tid")),
+        ip(c18(2, "Tid")),
+        c13u("ThreadId", "{0, 1}", "specification"),
+        c13u("Tid", "{0, 1}", "specification"),
+        c13u("Tid", "{0, 1}", "implementation"),
+        impl_only("Zed", "{1}"),
+        "pairing: failed (1 checks)\n".to_owned(),
+    ]
+    .concat();
+    let big_plain = [sp(c18(2, "Tid")), ip(c18(2, "Tid")), "pairing: ok\n".to_owned()].concat();
+    let big_decide = [
+        sp(c10_warn(2, 65536)),
+        sp(c18(2, "Tid")),
+        ip(c10_warn(2, 65536)),
+        ip(c18(2, "Tid")),
+        "pairing: ok\n".to_owned(),
+    ]
+    .concat();
+    let whole = [sp(c10_fail(3, 2147483648)), impl_only("Acq", "{1}"), "pairing: failed (1 checks)\n".to_owned()].concat();
+    let rc_plain = [sp(c10_fail(3, 2147483648)), "pairing: failed (1 checks)\n".to_owned()].concat();
+    let rc_decide = [
+        sp(c10_fail(3, 2147483648)),
+        sp(c10_warn(4, 70000)),
+        sp(c10_warn(5, 70000)),
+        sp(c10_warn(6, 65536)),
+        "pairing: failed (1 checks)\n".to_owned(),
+    ]
+    .concat();
+    let ok = "pairing: ok\n".to_owned();
+    let x1 = op_line(&[op_s(&op_tv("X", &["1"]))], &[op_r("1")], &[0, 1]);
+    let not_json = r#"{"statuses":{"a":"done","b":"done"},"words":{"a":[{"s":{"t":"ThreadId","f":[1]}}"#.to_owned();
+    let v = |ls: &[&String]| -> Vec<String> { ls.iter().map(|l| (*l).clone()).collect() };
+    type Case = (&'static str, Vec<String>, Vec<String>, String, Option<String>);
+    let mut cases: Vec<Case> = vec![
+        ("c18", v(&[&c18_line, &multi]), v(&[&c18_line, &zed]), c18_report, None),
+        ("big", v(&[&big, &mid]), v(&[&big]), big_plain, Some(big_decide)),
+        // X(2) reported, then `null` refused: X stays implementation-only.
+        ("undo-first", v(&[&okl, &r1]), v(&[&okl, &x1]), [impl_only("X", "{1}"), ok.clone()].concat(), None),
+        // Y, Z, W, Tid(0) at the second observation; ThreadId, P, Q in the
+        // second word: none recorded, no C18 for lines 2 and 4.
+        (
+            "undo-later-nested",
+            v(&[&r2, &tid1, &r2b]),
+            v(&[&tid1]),
+            [sp(c18(3, "Tid")), ip(c18(2, "Tid")), ok.clone()].concat(),
+            None,
+        ),
+        // Every tag reported, then the writers' form (line 2) or a count above
+        // its word (line 3, also C10) refuses the line.
+        ("undo-whole-line", v(&[&r3a, &r3b]), v(&[&okl]), whole.clone(), Some(whole)),
+        // S{1} known, S() in a refused line; N() twice and N(7), new.
+        ("undo-known-arity", v(&[&s1, &r4]), v(&[&s1]), ok.clone(), None),
+        // K(2) and K() first in a refused line, K(2) accepted, K() refused.
+        ("undo-then-accepted", v(&[&rk, &ak, &rk0]), v(&[&ak]), ok.clone(), None),
+        ("refused-c10", v(&[&okl, &rc1, &rc2, &rc3, &rc4]), v(&[&okl]), rc_plain, Some(rc_decide)),
+    ];
+    // Refusals: their text and line, on either side (`{S}`/`{I}` and the
+    // serde text are checked by prefix below).
+    let refusals: Vec<(&'static str, Vec<String>, Vec<String>, String)> = vec![
+        ("not-json-spec", v(&[&okl, &not_json]), v(&[&okl]), "ERR {S}: line 3: not JSON: ".into()),
+        ("not-json-impl", v(&[&c18_line]), v(&[&r1, &not_json]), "ERR {I}: line 3: not JSON: ".into()),
+        ("not-object-list", v(&[&okl]), v(&[&okl, &"[1,2]".to_owned()]), "ERR {I}: line 3: the line is not a JSON object".into()),
+        ("not-object-string", v(&[&r2, &"\"s\"".to_owned()]), v(&[&okl]), "ERR {S}: line 3: the line is not a JSON object".into()),
+        ("not-object-null", v(&[&okl]), v(&[&"null".to_owned()]), "ERR {I}: line 2: the line is not a JSON object".into()),
+        ("not-object-number", v(&[&"7".to_owned(), &okl]), v(&[&okl]), "ERR {S}: line 2: the line is not a JSON object".into()),
+    ];
+    for (name, s, i, want) in refusals {
+        cases.push((name, s, i, want.clone(), Some(want)));
+    }
+    let mut seen = 0;
+    for (name, s, i, plain, decide) in &cases {
+        let spath = file(&dir, &format!("{name}-spec.jsonl"), AB, s.as_slice());
+        let ipath = file(&dir, &format!("{name}-impl.jsonl"), AB, i.as_slice());
+        let fill = |x: &str| x.replace("{S}", &spath.display().to_string()).replace("{I}", &ipath.display().to_string());
+        for merge in [false, true] {
+            for d in [false, true] {
+                let got = op_both(name, &spath, &ipath, merge, d);
+                seen += 1;
+                // The hand-derived reports, without --merge (some files are
+                // not in byte order: --merge adds C6 rows the oracle covers).
+                if merge {
+                    continue;
+                }
+                let want = fill(if d { decide.as_ref().unwrap_or(plain) } else { plain });
+                if want.starts_with("ERR ") && !want.ends_with("object") {
+                    assert!(got.starts_with(&want), "conformance: ONE-PARSE: {name} merge={merge} decide={d}: got {got:?}, want prefix {want:?}");
+                } else {
+                    assert_eq!(got, want, "conformance: ONE-PARSE: {name} merge={merge} decide={d}");
+                }
+            }
+        }
+    }
+    assert_eq!(seen, 14 * 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A line over `a`, `b`, `c` in the writers' form.
+fn op_line3(a: &[String], b: &[String], c: &[String], counts: &[u64]) -> String {
+    let cs: Vec<String> = counts.iter().map(u64::to_string).collect();
+    format!(
+        r#"{{"statuses":{{"a":"done","b":"done","c":"done"}},"words":{{"a":[{}],"b":[{}],"c":[{}]}},"counts":[{}]}}"#,
+        a.join(","),
+        b.join(","),
+        c.join(","),
+        cs.join(",")
+    )
+}
+
+/// `parse_line_scan` with a recording hook and `lens` (pre-filled, so that
+/// the clearing shows), and the outcome as text.
+fn op_scan(text: &str, names: &[String]) -> (Vec<(String, usize)>, Vec<usize>, String) {
+    use crate::conformance::interchange::parse_line_scan;
+    let mut calls = Vec::new();
+    let mut lens = vec![99, 98];
+    let r = parse_line_scan(text, names, &mut |t: &str, a: usize| calls.push((t.to_owned(), a)), Some(&mut lens));
+    let out = match r {
+        Ok((key, summary, n)) => format!("OK {key} {summary:?} {n:?}"),
+        Err(e) => format!("ERR {e}"),
+    };
+    (calls, lens, out)
+}
+
+/// `parse_line_n`'s outcome as text (as `op_scan`).
+fn op_parse_n(text: &str, names: &[String]) -> String {
+    match crate::conformance::interchange::parse_line_n(text, names) {
+        Ok((key, summary, n)) => format!("OK {key} {summary:?} {n:?}"),
+        Err(e) => format!("ERR {e}"),
+    }
+}
+
+/// Added by the tester (feat/pairing-oneparse, `ONE-PARSE`).
+/// `parse_line_scan` on lines over `a`, `b`, `c`: the hook's calls (tag,
+/// arity) are every `{t, f}` of the observations, words in `names` order,
+/// observations in order, each value in pre-order — an object before its
+/// fields, through lists (derived by hand from the line); `lens` is cleared
+/// and gets each word's length in `names` order ([3, 0, 1]); the outcome
+/// (key, summary, `n`) equals `parse_line_n`'s, with and without `n`, and
+/// with a no-op hook and no `lens`. On a refusal the calls and lengths are
+/// those of the prefix the parser reached (derived by hand: at a field of the
+/// first value, in the last word, at a word that is not an array, at the
+/// counts after every word, before the words), and the refusal's text is
+/// `parse_line_n`'s. Failing directions: post-order calls, a list's tags
+/// skipped, `lens` in another order or not cleared.
+#[test]
+fn op_parse_line_scan_tags_lens_and_prefix() {
+    use crate::conformance::interchange::parse_line_scan;
+    let names = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let p = |r: &str| op_tv("P", &[&op_tv("Q", &["1"]), &format!("[{}]", op_tv("R", &[r].iter().copied().filter(|x| !x.is_empty()).collect::<Vec<_>>()))]);
+    let c_word = |v: &str| vec![op_s(&format!("[{},[{}]]", op_tv("T", &[]), op_tv("U", &[&op_tv("V", &[v])])))];
+    let a_word = |r: &str| vec![op_s(&p(r)), op_r("null"), op_r(&op_tv("S", &["2"]))];
+    let counts = [0, 1, 0, 0, 0, 1, 3, 0];
+    let line = op_line3(&a_word(""), &[], &c_word("1"), &counts);
+    let all: Vec<(String, usize)> =
+        [("P", 2), ("Q", 1), ("R", 0), ("S", 1), ("T", 0), ("U", 1), ("V", 1)].map(|(t, a)| (t.to_owned(), a)).to_vec();
+    let (calls, lens, out) = op_scan(&line, &names);
+    assert!(out.starts_with("OK "), "conformance: ONE-PARSE: {out}");
+    assert_eq!(calls, all, "conformance: ONE-PARSE: the hook's calls");
+    assert_eq!(lens, vec![3, 0, 1], "conformance: ONE-PARSE: lens");
+    assert_eq!(out, op_parse_n(&line, &names), "conformance: ONE-PARSE: as parse_line_n");
+    let with_n = format!("{},\"n\":5}}", &line[..line.len() - 1]);
+    let (calls_n, lens_n, out_n) = op_scan(&with_n, &names);
+    assert!(out_n.ends_with(" Some(5)"), "conformance: ONE-PARSE: {out_n}");
+    assert_eq!((calls_n, lens_n, out_n.clone()), (all.clone(), vec![3, 0, 1], op_parse_n(&with_n, &names)));
+    // A no-op hook and no lens.
+    let plain = match parse_line_scan(&with_n, &names, &mut |_, _| {}, None) {
+        Ok((key, summary, n)) => format!("OK {key} {summary:?} {n:?}"),
+        Err(e) => format!("ERR {e}"),
+    };
+    assert_eq!(plain, out_n, "conformance: ONE-PARSE: a no-op hook");
+    // Refusals: (what, line, calls, lens, the refusal's text).
+    let pre = |k: usize| all[..k].to_vec();
+    let cases: Vec<(&str, String, Vec<(String, usize)>, Vec<usize>, &str)> = vec![
+        ("a field of the first value", op_line3(&a_word("null"), &[], &c_word("1"), &counts),
+            vec![("P".into(), 2), ("Q".into(), 1), ("R".into(), 1)], vec![3], "ERR `null` other than ⊥ is invalid"),
+        ("the last word", op_line3(&a_word(""), &[], &c_word("1.5"), &counts), pre(7), vec![3, 0, 1],
+            "ERR a number other than an integer within signed 64 bits is invalid"),
+        ("a word that is not an array", line.replace("\"b\":[]", "\"b\":{}"), pre(4), vec![3],
+            "ERR the word of `b` is not an array"),
+        ("the counts", op_line3(&a_word(""), &[], &c_word("1"), &[0, 1, 0, 0, 0, 1, 9, 0]), pre(7), vec![3, 0, 1],
+            "ERR a count 9 exceeds the length 3 of `a`'s word"),
+        ("the writers' form", line.replace("\"counts\":[", "\"counts\": ["), pre(7), vec![3, 0, 1],
+            "ERR the line is not in the form the writers emit"),
+        ("an unknown key", line.replacen('{', "{\"x\":0,", 1), vec![], vec![], "ERR unknown key `x`"),
+        ("not JSON", line[..line.len() - 1].to_owned(), vec![], vec![], "ERR not JSON: "),
+        ("not an object", "[1]".to_owned(), vec![], vec![], "ERR the line is not a JSON object"),
+    ];
+    for (what, l, want_calls, want_lens, want) in cases {
+        let (calls, lens, out) = op_scan(&l, &names);
+        assert!(out.starts_with(want), "conformance: ONE-PARSE: {what}: {out}");
+        assert_eq!(out, op_parse_n(&l, &names), "conformance: ONE-PARSE: {what}: as parse_line_n");
+        assert_eq!(calls, want_calls, "conformance: ONE-PARSE: {what}: calls");
+        assert_eq!(lens, want_lens, "conformance: ONE-PARSE: {what}: lens");
+    }
+}
+
+/// `normal_value` before `ONE-PARSE` (e228278 interchange.rs:1435-1475),
+/// copied: the oracle of `normal_value` now that it goes through
+/// `normal_value_with`.
+fn op_old_normal_value(v: &Value) -> Result<String, String> {
+    use crate::conformance::interchange::json_string;
+    let invalid = |what: &str| format!("{what} is invalid in format version 1");
+    match v {
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Ok(i.to_string()),
+            None => Err(invalid("a number other than an integer within signed 64 bits")),
+        },
+        Value::Object(m) => {
+            let (Some(Value::String(tag)), Some(Value::Array(fields)), 2) = (m.get("t"), m.get("f"), m.len()) else {
+                return Err(invalid("an object other than {\"t\":…,\"f\":[…]}"));
+            };
+            let mut out = format!("{{\"t\":{},\"f\":[", json_string(tag));
+            for (i, x) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&op_old_normal_value(x)?);
+            }
+            out.push_str("]}");
+            Ok(out)
+        }
+        Value::Null => Err(invalid("`null` other than ⊥")),
+        Value::String(s) => Ok(json_string(s)),
+        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (i, x) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&op_old_normal_value(x)?);
+            }
+            out.push(']');
+            Ok(out)
+        }
+    }
+}
+
+/// Added by the tester (feat/pairing-oneparse, `ONE-PARSE`). `normal_value`
+/// against the old one (`op_old_normal_value`) on accepted and refused
+/// values (integers at the i64 bounds and past them, floats, escapes, `null`
+/// at depth, objects with other keys or key types, `f` not a list); and,
+/// for every value, the tags `parse_line_scan`'s hook reports for a line
+/// sending it against the old `walk` (e228278 pairing.rs:487-511) on the
+/// same value when the line is accepted: the same tag → arity sets, and the
+/// same C18 sequence. Failing directions: a changed normal form or refusal
+/// text, a tag the hook misses or adds.
+#[test]
+fn op_normal_value_and_the_hook_equal_the_old() {
+    use crate::conformance::interchange::{normal_value, parse_line_scan};
+    use std::collections::BTreeMap;
+    let values = [
+        "0", "-9223372036854775808", "9223372036854775807", "9223372036854775808", "-9223372036854775809",
+        "1.5", "1e3", "-0", r#""a\"b\u00e9\n""#, r#""a\"bé\n""#, "true", "false", "null", "[]", "[1,[2,[3]]]", "[1,null]",
+        r#"{"t":"A","f":[]}"#, r#"{"f":[1],"t":"A"}"#, r#"{"t":"A","f":[1],"x":2}"#, r#"{"t":1,"f":[]}"#,
+        r#"{"t":"A","f":{}}"#, r#"{"t":"A"}"#, "{}",
+        r#"{"t":"A","f":[{"t":"B","f":[null]}]}"#, r#"[{"t":"A","f":[]},1.5]"#,
+        r#"{"t":"Tid","f":[{"t":"ThreadId","f":[[{"t":"Tid","f":[]}],{"t":"A","f":[1,2]}]},[{"t":"ThreadId","f":[]}]]}"#,
+        r#"[[{"t":"Tid","f":[1]}],{"t":"A","f":[[],[{"t":"A","f":[]}]]}]"#,
+    ];
+    let names = ["a".to_owned(), "b".to_owned()];
+    let mut accepted = 0;
+    for text in values {
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(normal_value(&v), op_old_normal_value(&v), "conformance: ONE-PARSE: normal_value {text}");
+        let line = op_line(&[op_s(text)], &[], &[0]);
+        let mut calls: Vec<(String, usize)> = Vec::new();
+        let r = parse_line_scan(&line, &names, &mut |t: &str, a: usize| calls.push((t.to_owned(), a)), None);
+        if r.is_err() {
+            continue;
+        }
+        accepted += 1;
+        let mut tags: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut c18 = Vec::new();
+        op_old::walk(&v, &mut tags, &mut |w| c18.push(w));
+        let mut got: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for (t, a) in &calls {
+            got.entry(t.clone()).or_default().insert(*a);
+        }
+        assert_eq!(got, tags, "conformance: ONE-PARSE: tags of {text}");
+        let got18: Vec<String> = calls
+            .iter()
+            .filter(|(t, _)| t == "ThreadId" || t == "Tid")
+            .map(|(t, _)| {
+                format!(
+                    "a value is tagged {}, the name of an identity type; if it is a process \
+                     identity, the programs must send its role name instead",
+                    crate::conformance::interchange::json_string(t)
+                )
+            })
+            .collect();
+        assert_eq!(got18, c18, "conformance: ONE-PARSE: C18 of {text}");
+    }
+    // Derived: a line is accepted when the value is valid and already in its
+    // normal form (the writers' form): 0 and the two i64 bounds (not `-0`,
+    // written `0`), the string with `é` unescaped (serde_json's escaping),
+    // the booleans, `[]`, `[1,[2,[3]]]`, `{"t":"A","f":[]}` (not `f` before
+    // `t`), and the two last values: 11.
+    assert_eq!(accepted, 11, "conformance: ONE-PARSE: accepted values");
+}

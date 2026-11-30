@@ -11,6 +11,11 @@
   (the A2A vocabulary's `Working`, `Completed`, `Canceled`) still pass. A C13 failure on such a tag gets the
   suffix `; "T" is used with and without fields in the {specification|implementation|specification and the
   implementation} (C13u)`. `online --spec` checks neither C13 nor C13u.
+- **Pairing check, one parse per line.** The check reads its C10, C13 (and C13u) and C18 facts off the join's
+  own parse of each line instead of parsing the line a second time; a line the join's reader refuses is read as
+  before. Its output is unchanged. On the A2A experiment-4 cell of 1.73 M specification lines, the join with
+  the check takes 154 s instead of 220 s (`wall_ms`, the same machine and session; 227 s in an earlier run), and
+  the check alone 129 s instead of 202 s; on the 7.43 M cell the join takes 674 s instead of 962 s.
 - **Pairing check and reader, C6.** A repeated line names the line it repeats: `line N repeats line M`, in the
   pairing check (with and without `--merge`), in both readers' refusals (`<file>: line N repeats line M`; before:
   `<file>: line N: the line repeats line M (each line is one distinct summary)`) and in JMC.

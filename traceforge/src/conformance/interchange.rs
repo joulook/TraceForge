@@ -1433,6 +1433,13 @@ impl std::error::Error for JoinError {}
 /// A value's normal form (R2, ruling Q8; G1-2 widened Q9): integers, strings,
 /// booleans, lists and `{t, f}` objects; `Err` names a value version 1 forbids.
 pub(crate) fn normal_value(v: &Value) -> Result<String, String> {
+    normal_value_with(v, &mut |_, _| {})
+}
+
+/// [`normal_value`], calling `on_tag(t, |f|)` for every `{t, f}` object in
+/// pre-order (an object before its fields, the fields in order). The calls of a
+/// value that is refused stop at the refusal.
+fn normal_value_with(v: &Value, on_tag: &mut dyn FnMut(&str, usize)) -> Result<String, String> {
     match v {
         Value::Number(n) => match n.as_i64() {
             Some(i) => Ok(i.to_string()),
@@ -1446,12 +1453,13 @@ pub(crate) fn normal_value(v: &Value) -> Result<String, String> {
             else {
                 return Err(invalid("an object other than {\"t\":…,\"f\":[…]}"));
             };
+            on_tag(tag, fields.len());
             let mut out = format!("{{\"t\":{},\"f\":[", json_string(tag));
             for (i, x) in fields.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&normal_value(x)?);
+                out.push_str(&normal_value_with(x, on_tag)?);
             }
             out.push_str("]}");
             Ok(out)
@@ -1466,7 +1474,7 @@ pub(crate) fn normal_value(v: &Value) -> Result<String, String> {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&normal_value(x)?);
+                out.push_str(&normal_value_with(x, on_tag)?);
             }
             out.push(']');
             Ok(out)
@@ -1512,6 +1520,24 @@ pub(crate) fn parse_line_n(
     text: &str,
     names: &[String],
 ) -> Result<(String, CompactSummary, Option<u64>), String> {
+    parse_line_scan(text, names, &mut |_, _| {}, None)
+}
+
+/// [`parse_line_n`] for the pairing check (`ONE-PARSE`), which reads its C10,
+/// C13 and C18 facts off this parse instead of parsing the line again:
+/// `on_tag(t, |f|)` for every `{t, f}` object of the observations, words in
+/// `names` order, observations in order, each value in pre-order; and, when
+/// `lens` is given, it is cleared and receives each word's length in `names`
+/// order. On `Err` the calls made so far are those of the line's prefix.
+pub(crate) fn parse_line_scan(
+    text: &str,
+    names: &[String],
+    on_tag: &mut dyn FnMut(&str, usize),
+    mut lens: Option<&mut Vec<usize>>,
+) -> Result<(String, CompactSummary, Option<u64>), String> {
+    if let Some(l) = lens.as_deref_mut() {
+        l.clear();
+    }
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
     let Value::Object(m) = v else {
         return Err("the line is not a JSON object".to_string());
@@ -1551,6 +1577,9 @@ pub(crate) fn parse_line_n(
                 obs.len(), u32::MAX
             ));
         }
+        if let Some(l) = lens.as_deref_mut() {
+            l.push(obs.len());
+        }
         let mut w = Vec::with_capacity(obs.len());
         for o in obs {
             let one = match o {
@@ -1558,9 +1587,9 @@ pub(crate) fn parse_line_n(
                 _ => None,
             };
             w.push(match one {
-                Some((k, x)) if k == "s" && !x.is_null() => ObsText::Send(normal_value(x)?),
+                Some((k, x)) if k == "s" && !x.is_null() => ObsText::Send(normal_value_with(x, on_tag)?),
                 Some((k, Value::Null)) if k == "r" => ObsText::Recv(None),
-                Some((k, x)) if k == "r" => ObsText::Recv(Some(normal_value(x)?)),
+                Some((k, x)) if k == "r" => ObsText::Recv(Some(normal_value_with(x, on_tag)?)),
                 _ => {
                     return Err(format!(
                         "an observation of `{n}` is not {{\"s\":V}}, {{\"r\":V}} or {{\"r\":null}}"

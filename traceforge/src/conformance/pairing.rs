@@ -13,9 +13,11 @@
 //!   order.
 //! - **C10**: every count is at most 2^31−1 (the bound both readers accept) and
 //!   every word has at most 2^31−1 events. Under `--decide` a count above 65535
-//!   is a warning: Decide refuses it only in a line it classifies. C10 reads the
-//!   raw line, before it is parsed: a count above the bound is reported even in
-//!   a line the reader would also refuse (a count longer than its word).
+//!   is a warning: Decide refuses it only in a line it classifies. C10 covers
+//!   every line: a count above the bound is reported even in a line the reader
+//!   would also refuse (a count longer than its word). A line the reader accepts
+//!   is checked on the values it parsed (`ONE-PARSE`: the check parses each line
+//!   once, with the join's parser); a refused line, on its raw JSON.
 //! - **C13**: a tag used on both sides is used with the same field arities on
 //!   both. A tag seen on one side only is a warning, never a failure: a
 //!   specification-only tag is one the implementation never sends, and an
@@ -55,7 +57,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::conformance::interchange::{parse_line_n, sorted_names, JoinError, PreRead, ReadFile, SeenKeys};
+use crate::conformance::compact::OrdCounts;
+use crate::conformance::interchange::{parse_line_scan, sorted_names, JoinError, PreRead, ReadFile, SeenKeys};
 
 /// The largest count either reader accepts (JMC reads counts as `int`).
 const COUNT_MAX: u64 = (1 << 31) - 1;
@@ -383,56 +386,91 @@ fn read_side(
     let mut kept_ns: Vec<Option<u64>> = Vec::new();
     let mut kept_ok = keep;
     let mut last: Option<(usize, String)> = None;
+    // `ONE-PARSE`: per line, the tags first recorded by it (undone if the line
+    // is refused), its C18 messages, its words' lengths.
+    let mut undo: Vec<(String, usize)> = Vec::new();
+    let mut c18: Vec<String> = Vec::new();
+    let mut lens: Vec<usize> = Vec::new();
     for (k, l) in lines.enumerate() {
         let number = k + 2;
         let l = l.map_err(|e| at(Some(number), e.to_string()))?;
-        let v: Value = serde_json::from_str(&l).map_err(|e| at(Some(number), format!("not JSON: {e}")))?;
-        let Value::Object(m) = &v else {
-            return Err(at(Some(number), "the line is not a JSON object".into()));
+        // `ONE-PARSE`: the join's parse, which reports the line's tags as it
+        // goes; C10, C13 and C18 are read off it. C13 and C18 only from a line
+        // the reader accepts.
+        undo.clear();
+        c18.clear();
+        let parsed = {
+            let tags = &mut out.tags;
+            let mut on_tag = |t: &str, arity: usize| {
+                if t == "ThreadId" || t == "Tid" {
+                    c18.push(identity_tag(t));
+                }
+                match tags.get_mut(t) {
+                    Some(set) => {
+                        if set.insert(arity) {
+                            undo.push((t.to_owned(), arity));
+                        }
+                    }
+                    None => {
+                        tags.insert(t.to_owned(), BTreeSet::from([arity]));
+                        undo.push((t.to_owned(), arity));
+                    }
+                }
+            };
+            parse_line_scan(&l, &sorted, &mut on_tag, Some(&mut lens))
         };
-        // C10.
-        if let Some(Value::Array(cs)) = m.get("counts") {
-            if let Some(c) = cs.iter().filter_map(Value::as_u64).find(|&c| c > COUNT_MAX) {
-                fail(
-                    report,
-                    "C10",
-                    format!("line {number}: the count {c} is out of bounds (both readers accept counts up to 2^31-1)"),
-                );
-            } else if let Some(c) =
-                cs.iter().filter_map(Value::as_u64).find(|&c| opts.decide && c > DECIDE_COUNT_MAX)
-            {
-                warn(
-                    report,
-                    "C10",
-                    format!(
-                        "line {number}: the count {c} exceeds 65535; --decide refuses the join if it \
-                         classifies this line"
-                    ),
-                );
-            }
-        }
-        if let Some(Value::Object(wm)) = m.get("words") {
-            for (n, w) in wm {
-                if let Value::Array(obs) = w {
-                    if obs.len() as u64 > WORD_MAX {
+        match &parsed {
+            Ok((_, summary, _)) => {
+                // C10, on the counts and words the reader accepted (the same
+                // values, in the same order, as the line's `counts` and `words`).
+                match &summary.ord {
+                    OrdCounts::U8(v) => c10_counts(v.iter().map(|&c| u64::from(c)), opts, number, report, &fail, &warn),
+                    OrdCounts::U16(v) => c10_counts(v.iter().map(|&c| u64::from(c)), opts, number, report, &fail, &warn),
+                    OrdCounts::U32(v) => c10_counts(v.iter().map(|&c| u64::from(c)), opts, number, report, &fail, &warn),
+                }
+                for (n, &len) in sorted.iter().zip(&lens) {
+                    if len as u64 > WORD_MAX {
                         fail(
                             report,
                             "C10",
-                            format!("line {number}: the word of `{n}` has {} events (at most 2^31-1)", obs.len()),
+                            format!("line {number}: the word of `{n}` has {len} events (at most 2^31-1)"),
                         );
                     }
                 }
+                for what in c18.drain(..) {
+                    warn(report, "C18", format!("line {number}: {what}"));
+                }
             }
-        }
-        // C13, C13u and C18 only from a line the reader accepts.
-        let parsed = parse_line_n(&l, &sorted);
-        if parsed.is_ok() {
-            if let Some(Value::Object(wm)) = m.get("words") {
-                for obs in wm.values().filter_map(Value::as_array) {
-                    for x in obs.iter().filter_map(Value::as_object).flat_map(|om| om.values()) {
-                        walk(x, &mut out.tags, &mut |what| {
-                            warn(report, "C18", format!("line {number}: {what}"))
-                        });
+            Err(_) => {
+                // A refused line records no tags; the old reading gives its
+                // refusal (not JSON, not an object) and its C10.
+                for (t, arity) in undo.drain(..) {
+                    if let Some(set) = out.tags.get_mut(&t) {
+                        set.remove(&arity);
+                        if set.is_empty() {
+                            out.tags.remove(&t);
+                        }
+                    }
+                }
+                let v: Value =
+                    serde_json::from_str(&l).map_err(|e| at(Some(number), format!("not JSON: {e}")))?;
+                let Value::Object(m) = &v else {
+                    return Err(at(Some(number), "the line is not a JSON object".into()));
+                };
+                if let Some(Value::Array(cs)) = m.get("counts") {
+                    c10_counts(cs.iter().filter_map(Value::as_u64), opts, number, report, &fail, &warn);
+                }
+                if let Some(Value::Object(wm)) = m.get("words") {
+                    for (n, w) in wm {
+                        if let Value::Array(obs) = w {
+                            if obs.len() as u64 > WORD_MAX {
+                                fail(
+                                    report,
+                                    "C10",
+                                    format!("line {number}: the word of `{n}` has {} events (at most 2^31-1)", obs.len()),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -482,30 +520,39 @@ fn read_side(
     Ok((out, file))
 }
 
-/// Records every tag of `v` with its arity, and warns about tags that name an
-/// identity type (C18).
-fn walk(v: &Value, tags: &mut BTreeMap<String, BTreeSet<usize>>, c18: &mut dyn FnMut(String)) {
-    match v {
-        Value::Array(items) => {
-            for x in items {
-                walk(x, tags, c18);
-            }
-        }
-        Value::Object(m) => {
-            if let (Some(Value::String(t)), Some(Value::Array(f))) = (m.get("t"), m.get("f")) {
-                if t == "ThreadId" || t == "Tid" {
-                    c18(format!(
-                        "a value is tagged {}, the name of an identity type; if it is a process \
-                         identity, the programs must send its role name instead",
-                        crate::conformance::interchange::json_string(t)
-                    ));
-                }
-                tags.entry(t.clone()).or_default().insert(f.len());
-                for x in f {
-                    walk(x, tags, c18);
-                }
-            }
-        }
-        _ => {}
+/// C18's text for a value tagged `t`, an identity type's name.
+fn identity_tag(t: &str) -> String {
+    format!(
+        "a value is tagged {}, the name of an identity type; if it is a process \
+         identity, the programs must send its role name instead",
+        crate::conformance::interchange::json_string(t)
+    )
+}
+
+/// C10 on a line's counts, in order: the first above [`COUNT_MAX`] fails;
+/// else, under `--decide`, the first above [`DECIDE_COUNT_MAX`] warns.
+fn c10_counts(
+    mut counts: impl Iterator<Item = u64> + Clone,
+    opts: PairingOpts,
+    number: usize,
+    report: &mut PairingReport,
+    fail: &dyn Fn(&mut PairingReport, &'static str, String),
+    warn: &dyn Fn(&mut PairingReport, &'static str, String),
+) {
+    if let Some(c) = counts.clone().find(|&c| c > COUNT_MAX) {
+        fail(
+            report,
+            "C10",
+            format!("line {number}: the count {c} is out of bounds (both readers accept counts up to 2^31-1)"),
+        );
+    } else if let Some(c) = counts.find(|&c| opts.decide && c > DECIDE_COUNT_MAX) {
+        warn(
+            report,
+            "C10",
+            format!(
+                "line {number}: the count {c} exceeds 65535; --decide refuses the join if it \
+                 classifies this line"
+            ),
+        );
     }
 }
