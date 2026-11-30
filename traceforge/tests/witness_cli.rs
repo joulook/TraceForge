@@ -96,13 +96,14 @@ fn golden_both_paths_and_receive_links() {
                 if online { assert!(out.contains("first_miss_iteration: 1\n")); }
             }
             let line: serde_json::Value = serde_json::from_str(summary).unwrap();
-            let value = line["words"]["v"][1]["s"].as_u64().unwrap();
+            // The ⊥ poll at (1, 4) is not in the word (SPEC.md §3), so the send is word event 0.
+            let value = line["words"]["v"][0]["s"].as_u64().unwrap();
             values.insert(value);
             let (a, b, c) = ((value / 2) % 2, value % 2, value / 4);
             let expected = format!(concat!(
                 "uncovered summary (iteration {}): ",
                 "{{\"statuses\":{{\"v\":\"done\"}},\"words\":{{\"v\":[",
-                "{{\"r\":null}},{{\"s\":{}}},{{\"r\":{}}}]}},\"counts\":[]}}\n",
+                "{{\"s\":{}}},{{\"r\":{}}}]}},\"counts\":[]}}\n",
                 "thread \"main\"[tid=0]:\n",
                 "\t(0, 0): BEGIN\n\t(0, 1): TCREATE(1:\"v\")\n",
                 "\t(0, 2): TCREATE(2:\"blocked\")\n\t(0, 3): TCREATE(3:\"daemon\")\n",

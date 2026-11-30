@@ -409,8 +409,8 @@ fn rich_line(c: usize, b: usize) -> String {
     let r = v + 100;
     format!(concat!(
         "{{\"statuses\":{{\"v\":\"done\",\"x\":\"blocked\"}},",
-        "\"words\":{{\"v\":[{{\"s\":{v}}},{{\"r\":{r}}},{{\"r\":null}},{{\"s\":{r}}}],",
-        "\"x\":[{{\"r\":{r}}}]}},\"counts\":[0,0,0,0,4]}}"), v = v, r = r)
+        "\"words\":{{\"v\":[{{\"s\":{v}}},{{\"r\":{r}}},{{\"s\":{r}}}],",
+        "\"x\":[{{\"r\":{r}}}]}},\"counts\":[0,0,0,3]}}"), v = v, r = r)
 }
 
 /// The rich fixture's expected `threads` (thread order: main, u, d, x, v, w).
@@ -492,7 +492,11 @@ fn projection(raw: &str, visible: &[String]) -> String {
         .collect();
     vis.sort();
     let word = |t: usize| -> Vec<usize> {
-        events[t].iter().enumerate().filter(|(_, e)| e["e"] == "SEND" || e["e"] == "RECV")
+        // SPEC.md §8.2's `observed(ev)`: a SEND, or a RECV with `rf` not null, and not hidden;
+        // a ⊥ poll stays in the graph and in porf but is not a word position.
+        events[t].iter().enumerate()
+            .filter(|(_, e)| (e["e"] == "SEND" || (e["e"] == "RECV" && !e["rf"].is_null()))
+                && e["hidden"] != true)
             .map(|(k, _)| k).collect()
     };
     let mut statuses = Vec::new();
@@ -509,8 +513,6 @@ fn projection(raw: &str, visible: &[String]) -> String {
             let e = &events[*t][k];
             if e["e"] == "SEND" {
                 w.push(format!("{{\"s\":{}}}", jv(*t, k)));
-            } else if e["rf"].is_null() {
-                w.push("{\"r\":null}".to_owned());
             } else {
                 let rf = e["rf"].as_array().unwrap();
                 let (st, sk) = (rf[0].as_u64().unwrap() as usize, rf[1].as_u64().unwrap() as usize);
