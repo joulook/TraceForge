@@ -4,6 +4,13 @@
 
 ### Changed
 
+- **Pairing check, C13u (SPEC.md 5.5 §4, §6.3, §7.2).** `conf-join` (the join and `--check-pairing`) warns per
+  file on a tag written both with arity 0 and with a positive arity: `pairing: warning: C13u: the tag "T" has the
+  field arities S in the {specification|implementation}: one encoded name is written both with and without
+  fields, which §4 forbids; rename one of the elements`. It is a warning only, so existing exports with such tags
+  (the A2A vocabulary's `Working`, `Completed`, `Canceled`) still pass. A C13 failure on such a tag gets the
+  suffix `; "T" is used with and without fields in the {specification|implementation|specification and the
+  implementation} (C13u)`. `online --spec` checks neither C13 nor C13u.
 - **Pairing check and reader, C6.** A repeated line names the line it repeats: `line N repeats line M`, in the
   pairing check (with and without `--merge`), in both readers' refusals (`<file>: line N repeats line M`; before:
   `<file>: line N: the line repeats line M (each line is one distinct summary)`) and in JMC.
@@ -15,7 +22,7 @@
 - **`online --spec` runs the pairing check.** Before the run, the specification file is checked against the
   program as `conf-join` checks it against an implementation file: the program's visible names, roles and model
   stand for the implementation header's (C2, C3, C4, C6, C10, C18). C3 checks only that the models are equal,
-  since `online` also runs under `cd`. C13 is not checked: a program's tags are known only from what it sends.
+  since `online` also runs under `cd`. C13 (and C13u) is not checked: a program's tags are known only from what it sends.
   This differs from JMC, which checks C13 against the tags the program declares. A failure refuses the run
   (exit 2) without the usage text; `--no-pairing-check` skips the check, as in `conf-join` and JMC. The
   reader's own refusals keep their text.

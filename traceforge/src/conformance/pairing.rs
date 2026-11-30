@@ -20,7 +20,13 @@
 //!   both. A tag seen on one side only is a warning, never a failure: a
 //!   specification-only tag is one the implementation never sends, and an
 //!   implementation-only tag is left to the join, which reports its lines as
-//!   uncovered.
+//!   uncovered. When the two sets differ and either side uses the tag both
+//!   with and without fields, the failure names that side (C13u's suffix).
+//! - **C13u**: SPEC.md §4's encoded-name rule, on each file: a tag written
+//!   with arity 0 and with a positive arity in one file is a warning (one
+//!   encoded name for a unit value and a value with fields). A warning, not a
+//!   failure: existing exports have such tags and pass C13. Emitted after both
+//!   files are read and before the two-sided rows, specification first.
 //! - **C18**: identities are role names. A role name is a JSON string and
 //!   cannot be told from any other string, and a tag name does not establish a
 //!   type, so C18 cannot fail on the files alone: it is the programs'
@@ -30,14 +36,14 @@
 //! `online --spec` runs the same check with the program in the
 //! implementation file's place ([`check_pairing_program`]): its visible names,
 //! its roles and its model stand for the implementation header's; C3 checks
-//! only that the models are equal, and C13 is not checked.
+//! only that the models are equal, and C13 and C13u are not checked.
 //!
 //! A header the join's reader refuses (a missing or ill-typed field, an invalid,
 //! unsorted or repeated role name, `roles` omitting a visible name, a form no
 //! writer emits) stops the check: it returns the reader's refusal, with the
 //! same text, and checks nothing else, so it is printed once and no warning
 //! precedes it. A line that does not parse as a summary is not a pairing
-//! failure: the check skips its tags (C13, C18), and the join refuses it with
+//! failure: the check skips its tags (C13, C13u, C18), and the join refuses it with
 //! its own message. Such a line still counts for C6, by its text, and for C10.
 //! A file that cannot be read, or a header or line that is not a JSON object,
 //! is refused here as in the join.
@@ -70,7 +76,7 @@ pub struct PairingOpts {
 /// One failed or warned row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingItem {
-    /// The contract row, `C2` … `C18`.
+    /// The contract row, `C2` … `C18` (`C13u` included).
     pub row: &'static str,
     pub what: String,
 }
@@ -156,6 +162,8 @@ pub fn check_pairing_keep(
     let mut report = PairingReport::default();
     let (s, sf) = read_side(spec, opts, &mut report, keep)?;
     let (i, imf) = read_side(imp, opts, &mut report, keep)?;
+    unit_fields(&s, "specification", &mut report);
+    unit_fields(&i, "implementation", &mut report);
     compare(&s, &i, true, &mut report);
     let pre = match (sf, imf) {
         (Some(spec), Some(imp)) => Some(PreRead { spec, imp }),
@@ -169,7 +177,7 @@ pub fn check_pairing_keep(
 /// [`check_pairing`] with the program in the implementation's place, except
 /// two: C3 checks only that the models are equal, since the online check runs
 /// under every model it can name (`cd` included), not only a join's; and C13
-/// is not checked and gives no warning, since a program's tags and arities are
+/// and C13u are not checked and give no warning, since a program's tags and arities are
 /// known only from the values it sends. `Err` as for [`check_pairing`].
 pub fn check_pairing_program(
     spec: &Path,
@@ -238,15 +246,26 @@ fn compare(s: &Side, i: &Side, join: bool, report: &mut PairingReport) {
     }
     for (tag, sa) in &s.tags {
         match i.tags.get(tag) {
-            Some(ia) if ia != sa => fail(
-                report,
-                "C13",
-                format!(
-                    "the tag {} has the field arities {sa:?} in the specification and {ia:?} \
-                     in the implementation",
-                    crate::conformance::interchange::json_string(tag)
-                ),
-            ),
+            Some(ia) if ia != sa => {
+                let t = crate::conformance::interchange::json_string(tag);
+                let mixed = match (mixed(sa), mixed(ia)) {
+                    (true, true) => Some("the specification and the implementation"),
+                    (true, false) => Some("the specification"),
+                    (false, true) => Some("the implementation"),
+                    (false, false) => None,
+                };
+                let suffix = mixed
+                    .map(|side| format!("; {t} is used with and without fields in {side} (C13u)"))
+                    .unwrap_or_default();
+                fail(
+                    report,
+                    "C13",
+                    format!(
+                        "the tag {t} has the field arities {sa:?} in the specification and {ia:?} \
+                         in the implementation{suffix}"
+                    ),
+                )
+            }
             Some(_) => {}
             None => report.warnings.push(PairingItem {
                 row: "C13",
@@ -269,6 +288,26 @@ fn compare(s: &Side, i: &Side, join: bool, report: &mut PairingReport) {
                 ),
             });
         }
+    }
+}
+
+/// Whether an arity set holds 0 together with a positive arity (C13u).
+fn mixed(arities: &BTreeSet<usize>) -> bool {
+    arities.contains(&0) && arities.iter().any(|&a| a > 0)
+}
+
+/// C13u on one file: a warning per tag written both with and without fields
+/// (SPEC.md §4's encoded-name rule), `side` naming the file's role.
+fn unit_fields(side: &Side, name: &str, report: &mut PairingReport) {
+    for (tag, arities) in side.tags.iter().filter(|(_, a)| mixed(a)) {
+        report.warnings.push(PairingItem {
+            row: "C13u",
+            what: format!(
+                "the tag {} has the field arities {arities:?} in the {name}: one encoded name is \
+                 written both with and without fields, which §4 forbids; rename one of the elements",
+                crate::conformance::interchange::json_string(tag)
+            ),
+        });
     }
 }
 
@@ -334,7 +373,7 @@ fn read_side(
     };
     let sorted = sorted_names(out.visible.as_deref().unwrap_or(&[]));
 
-    // The lines: C6, C10, C13, C18.
+    // The lines: C6, C10, C13 and C13u (their tags), C18.
     // Each line's key → the number of the first line with it (`CJ-MEM` (c):
     // kept lines' keys are not copied into it).
     let mut seen = SeenKeys::default();
@@ -385,7 +424,7 @@ fn read_side(
                 }
             }
         }
-        // C13 and C18 only from a line the reader accepts.
+        // C13, C13u and C18 only from a line the reader accepts.
         let parsed = parse_line_n(&l, &sorted);
         if parsed.is_ok() {
             if let Some(Value::Object(wm)) = m.get("words") {
