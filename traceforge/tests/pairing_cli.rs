@@ -775,3 +775,48 @@ fn c13u_in_the_help_text() {
     assert_eq!((code, e.as_str()), (0, ""));
     assert!(o.contains("with its contract row (C2, C3, C4, C6, C10, C13,\n                        C13u, C18), then `pairing: ok`"), "{o}");
 }
+
+// -------------------------------------------------------------- ONE-PARSE --
+// Added by the tester (feat/pairing-oneparse). The check reads C10, C13 and C18 off the join's
+// own parse of each line. Expected texts are derived from the check before the change (e228278
+// pairing.rs:392-449: C10 on the raw line, then C18 and the tags only from a line the reader
+// accepts, C18 after the line's C10).
+
+/// A word of 65536 sends by A, then B's receive of `W(Tid())` after all of them: the count
+/// 65536, which only a word longer than 65535 events allows in an accepted line. Under
+/// `--decide` each file warns C10, then C18, for its line 2. The specification's line 3 sends
+/// `ThreadId(1)` and `M(Tid())` with a count above A's word: the reader refuses it after its tags
+/// were seen, so it gives no C18 and its tags no C13 warning (they would be specification-only).
+#[test]
+fn one_parse_c10_before_c18_and_a_refused_line_gives_no_tags() {
+    let dir = scratch();
+    let w = tv("W", &[&tv("Tid", &[])]);
+    let sends = vec!["{\"s\":1}"; 65536].join(",");
+    let mut counts = vec!["0"; 65536];
+    counts.push("65536");
+    let big = format!("{{\"statuses\":{{\"A\":\"done\",\"B\":\"done\"}},\"words\":{{\"A\":[{sends}],\"B\":[{{\"r\":{w}}}]}},\"counts\":[{}]}}",
+        counts.join(","));
+    let refused = line(&format!("[{},{}]", tv("ThreadId", &["1"]), tv("M", &[&tv("Tid", &[])])), "1").replace("\"counts\":[0,1]", "\"counts\":[0,7]");
+    let s = write(&dir, "one-parse-s.jsonl", HEAD, &[big.clone(), refused]);
+    let i = write(&dir, "one-parse-i.jsonl", HEAD, &[big]);
+    let (ss, is) = (s.to_str().unwrap(), i.to_str().unwrap());
+    let c18 = |p: &str| format!("pairing: warning: C18: {p}: line 2: a value is tagged \"Tid\", the name of an identity type; \
+        if it is a process identity, the programs must send its role name instead\n");
+    let c10 = |p: &str| format!("pairing: warning: C10: {p}: line 2: the count 65536 exceeds 65535; --decide refuses the join \
+        if it classifies this line\n");
+    let plain = format!("{}{}pairing: ok\n", c18(ss), c18(is));
+    let decide = format!("{}{}{}{}pairing: ok\n", c10(ss), c18(ss), c10(is), c18(is));
+    for (flags, want) in [(vec![], &plain), (vec!["--merge"], &plain), (vec!["--decide"], &decide),
+        (vec!["--merge", "--decide"], &decide)] {
+        let mut a = vec!["--check-pairing"];
+        a.extend(flags.iter());
+        a.extend([ss, is]);
+        assert_eq!(conf_join(&a), (want.clone(), String::new(), 0), "{flags:?}");
+    }
+    // Before the join: the warnings but C10 (the check before a join does not take --decide),
+    // then the join's refusal of the specification's line 3.
+    let (_, e, code) = conf_join(&[ss, is]);
+    let want = format!("conf-join: {}conf-join: {}conf-join: refused: {ss}: line 3: a count 7 exceeds the length 1 of `A`'s word\n",
+        c18(ss), c18(is));
+    assert_eq!((code, e), (2, want));
+}
