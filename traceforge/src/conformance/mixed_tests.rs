@@ -1177,16 +1177,23 @@ fn c04_an_undeclared_invisible_operation_is_accepted() {
 fn c05_branch_dependent_visibility() {
     let v = vis(&["a", "c"]);
     let p = branch();
+    // Updated by the tester for the hiding change (HIDING-DESIGN §5, the lead's
+    // ruling 2026-11-28): M8 is the maximum over complete graphs of the declared
+    // threads' sends and receives `is_visible` rejects. A ⊥ read is now one of
+    // them, so the `n = 0` graph where C reads ⊥ has two (a's send^i and C's ⊥
+    // poll): the counter is 2 (before: 1). The premise is checked below on the
+    // kept graphs: without the ⊥ polls the maximum is still 1, and the graph
+    // reaching 2 has exactly one ⊥ poll.
     let mut bad = Vec::new();
     for e in ENGINES {
         let r = verify(cc(e, cfg(ConsType::Bag), &v, Selector::Ltr, false), &p, &p);
         if class(&r) != "conforms" {
             bad.push(format!("{e:?}: {}", class(&r)));
-        } else if invisible_ops(&r) != want_ops(e, 1) {
+        } else if invisible_ops(&r) != want_ops(e, 2) {
             bad.push(format!(
                 "{e:?}: counter {} (expected {})",
                 invisible_ops(&r),
-                want_ops(e, 1)
+                want_ops(e, 2)
             ));
         }
     }
@@ -1203,6 +1210,24 @@ fn c05_branch_dependent_visibility() {
     };
     let gs = &o.kept_impl_graphs;
     assert_eq!(gs.len(), 4, "conformance: four complete Impl graphs");
+    // The hiding change's premise (see the counter above): per graph, M8's count
+    // and the number of ⊥ receives of the declared threads.
+    let per: Vec<(usize, usize)> = gs
+        .iter()
+        .map(|g| {
+            let total = crate::conformance::ctx::invisible_ops_of_visible_threads(g, &v);
+            let bottoms = v
+                .iter()
+                .map(|n| tid(g, n))
+                .flat_map(|t| (0..g.thread_size(t) as u32).map(move |i| Event::new(t, i)))
+                .filter(|&e| matches!(g.label(e), LabelEnum::RecvMsg(r) if r.rf().is_none()))
+                .count();
+            (total, bottoms)
+        })
+        .collect();
+    assert_eq!(per.iter().map(|p| p.0).max(), Some(2), "conformance: M8 per graph {per:?}");
+    assert_eq!(per.iter().map(|p| p.0 - p.1).max(), Some(1), "conformance: without ⊥ {per:?}");
+    assert!(per.iter().filter(|p| p.0 == 2).all(|p| p.1 == 1), "conformance: the extra op is the ⊥ poll {per:?}");
     // (n, C reads something, is_visible((a,2)), a's word shape, c's word shape, sig)
     let mut rows = Vec::new();
     for g in gs {
@@ -1262,7 +1287,8 @@ fn c05_branch_dependent_visibility() {
             ("s", ""),
             "conformance: a's words"
         );
-        let c = if reads { "r" } else { "r⊥" };
+        // Updated by the tester for the hiding change: ⊥ is not in the word (before: "r⊥").
+        let c = if reads { "r" } else { "" };
         assert_eq!(
             (one.4.as_str(), zero.4.as_str()),
             (c, c),
@@ -1971,7 +1997,10 @@ fn c10_expected(name: &str) -> (bool, usize) {
         n if n.ends_with("/unannotated") => (true, 0),
         n if n.ends_with("/reply3") => (true, 2 * rounds_of(n)),
         "mixed/serverblock" => (true, 1),
-        "mixed/branch" => (false, 1),
+        // Updated by the tester for the hiding change (HIDING-DESIGN §5): C's ⊥
+        // poll is now an invisible op of a declared thread, so the `n = 0`, C-reads-⊥
+        // graph counts 2 (checked in `c05_branch_dependent_visibility`; before: 1).
+        "mixed/branch" => (false, 2),
         "mixed/cut" => (true, 1),
         "mixed/corpus/InvisibleRefactor" => (false, 2),
         "mixed/corpus/VisibleMutation" => (true, 2),
@@ -2024,7 +2053,8 @@ fn completes(c: &GridConfig, name: &str) -> bool {
 /// [`c10_configs`]: the verdict equals the oracle family's, every report is
 /// certified, and `invisible_ops_of_visible_threads` is the derived value —
 /// `2r` on the annotated server family where the graph completes, 0 where the
-/// run prunes first, 1 on serverblock/branch/cut. With `P4_DIFF_TABLES` set,
+/// run prunes first, 1 on serverblock/cut and 2 on branch (its ⊥ poll, since the
+/// hiding change; updated by the tester). With `P4_DIFF_TABLES` set,
 /// the rows (Part 6's columns, the counter appended) are written there.
 #[test]
 fn c10_mixed_benchmarks_and_the_counter() {

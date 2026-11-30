@@ -306,15 +306,19 @@ fn m1_blocking_and_non_blocking_empty_receives_differ() {
         Vec::<String>::new(),
         "a blocked receive contributed an observation"
     );
+    // Updated by the tester for the hiding change (HIDING-DESIGN §5,
+    // JMC-REMAINING §12): a non-blocking receive that read ⊥ is no longer an
+    // observation, so both words are empty and only the statuses (below)
+    // tell Ex. blocking's two shapes apart. Before: one `⊥` observation, and
+    // the words differed.
     assert_eq!(
-        shape(&wn, "w").len(),
-        1,
-        "a non-blocking empty receive contributed nothing: {:?}",
-        shape(&wn, "w")
+        shape(&wn, "w"),
+        Vec::<String>::new(),
+        "a non-blocking empty receive contributed an observation (⊥ is not in the word)"
     );
     assert!(
-        !observations_match(&wb, &wn, &vis),
-        "Ex. blocking's two shapes are indistinguishable"
+        observations_match(&wb, &wn, &vis),
+        "Ex. blocking's two words differ, though neither observes anything"
     );
 
     // And the statuses differ, which is the other half of Ex. blocking.
@@ -1366,7 +1370,9 @@ fn m1_bottom_and_a_value_are_different_observations() {
     let ws = wobs(&read_something, &vis).unwrap();
     let wn = wobs(&read_nothing, &vis).unwrap();
     assert_eq!(shape(&ws, "w").len(), 1, "{:?}", shape(&ws, "w"));
-    assert_eq!(shape(&wn, "w").len(), 1, "{:?}", shape(&wn, "w"));
+    // Updated by the tester for the hiding change (HIDING-DESIGN §5): the ⊥
+    // read contributes no observation (before: one `⊥`); ⊥ and a value still differ.
+    assert_eq!(shape(&wn, "w").len(), 0, "{:?}", shape(&wn, "w"));
     assert!(
         !observations_match(&ws, &wn, &vis),
         "⊥ and a value compared equal: {:?} vs {:?}",

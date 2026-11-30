@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::event::Event;
-use crate::event_label::{BlockType, LabelEnum};
+use crate::event_label::{Annotation, BlockType, LabelEnum, Visibility};
 use crate::exec_graph::ExecutionGraph;
 use crate::Config;
 
@@ -43,8 +43,8 @@ pub(crate) enum ReplayResult {
 pub(crate) struct Deviation {
     pub(crate) at: (usize, usize),
     pub(crate) thread: Option<String>,
-    /// One of `event`, `dest`, `value`, `options`, `child`, `unavailable`, `early-end`,
-    /// `overrun`, `status`.
+    /// One of `event`, `visibility`, `dest`, `value`, `options`, `child`, `unavailable`,
+    /// `early-end`, `overrun`, `status`.
     pub(crate) kind: &'static str,
     /// The graph's event and the program's, in the text witness's form (`None`: nothing).
     pub(crate) expected: Option<String>,
@@ -68,7 +68,7 @@ fn text_of(ev: &Ev, names: &[Option<String>]) -> String {
         Ev::Error(m) => format!("ERROR({m})"),
         Ev::TCreate(c) => format!("TCREATE({c}:{:?})", name(*c)),
         Ev::TJoin(c) => format!("TJOIN({c})"),
-        Ev::Send { to, v } => format!("SEND({}, {})", name(*to), v.as_deref().unwrap_or("<opaque>")),
+        Ev::Send { to, v, .. } => format!("SEND({}, {})", name(*to), v.as_deref().unwrap_or("<opaque>")),
         Ev::Recv { rf: None, .. } => "RECV() [TIMEOUT]".into(),
         Ev::Recv { rf: Some((t, k)), .. } => format!("RECV() [({t}, {k}) {}]", name(*t)),
         Ev::Nondet { i, .. } => format!("NONDET {i}"),
@@ -226,7 +226,7 @@ pub(crate) fn replay(config: Config, f: Arc<dyn Fn() + Send + Sync>, rec: &Graph
         let next_of = |t: usize, k: usize| -> Next<'_> {
             match done.get(t).and_then(|d| d.get(k)) {
                 Some((_, LabelEnum::Block(b))) if k + 1 == done[t].len() => match b.btype() {
-                    BlockType::Value(..) => Next::Waiting(Ev::Recv { try_: false, rf: None }),
+                    BlockType::Value(..) => Next::Waiting(Ev::Recv { try_: false, rf: None, hidden: false }),
                     BlockType::Join(c) => {
                         Next::Waiting(Ev::TJoin(tids.iter().position(|x| x == c).unwrap_or(usize::MAX)))
                     }
@@ -313,11 +313,33 @@ pub(crate) fn replay(config: Config, f: Arc<dyn Fn() + Send + Sync>, rec: &Graph
                         };
                         let mismatch = |kind| dev((t, k), kind, Some(text_of(exp, names)), Some(offered.clone()));
                         let pgc = pg.clone();
+                        // `visibility`: the offered send or receive is marked invisible iff the graph's
+                        // event is hidden (the file does not tell `Default` from explicit `Visible`).
+                        let offered_hidden = match o.label() {
+                            LabelEnum::SendMsg(s) => Some(s.annotation()),
+                            LabelEnum::RecvMsg(r) => Some(r.annotation()),
+                            _ => None,
+                        }
+                        .map(|a| a == Annotation::Explicit(Visibility::Invisible));
+                        if let (Some(have), Ev::Send { hidden, .. } | Ev::Recv { hidden, .. }) = (offered_hidden, exp) {
+                            if have != *hidden {
+                                let side = |h: bool| if h { "hidden" } else { "visible" };
+                                return Ok(Replay {
+                                    result: dev(
+                                        (t, k),
+                                        "visibility",
+                                        Some(format!("{} ({})", text_of(exp, names), side(*hidden))),
+                                        Some(format!("{offered} ({})", side(have))),
+                                    ),
+                                    warnings,
+                                });
+                            }
+                        }
                         let next = match (o.label(), exp) {
                             (_, Ev::End | Ev::Blk | Ev::Error(_)) => {
                                 return Ok(Replay { result: mismatch("overrun"), warnings })
                             }
-                            (LabelEnum::SendMsg(s), Ev::Send { to, v }) => {
+                            (LabelEnum::SendMsg(s), Ev::Send { to, v, .. }) => {
                                 let dest = s.loc().as_thread_id().and_then(|d| index.get(&d).copied());
                                 if dest != Some(*to) {
                                     return Ok(Replay { result: mismatch("dest"), warnings });
@@ -332,7 +354,7 @@ pub(crate) fn replay(config: Config, f: Arc<dyn Fn() + Send + Sync>, rec: &Graph
                                 }
                                 install_checked(config.clone(), pgc, o).map_err(|e| format!("{e:?}"))?
                             }
-                            (LabelEnum::RecvMsg(r), Ev::Recv { try_, rf }) => {
+                            (LabelEnum::RecvMsg(r), Ev::Recv { try_, rf, .. }) => {
                                 if r.is_non_blocking() != *try_ {
                                     return Ok(Replay { result: mismatch("event"), warnings });
                                 }

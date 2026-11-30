@@ -200,8 +200,9 @@ pub(crate) enum Ev {
     TCreate(usize),
     TJoin(usize),
     /// `v` in P5 normal form, or `None` for an opaque value.
-    Send { to: usize, v: Option<String> },
-    Recv { try_: bool, rf: Option<(usize, usize)> },
+    /// `hidden`: the event ends with `"hidden":true` (marked invisible; absent = not hidden).
+    Send { to: usize, v: Option<String>, hidden: bool },
+    Recv { try_: bool, rf: Option<(usize, usize)>, hidden: bool },
     /// `n` may be 2^64 (a choice over every `usize`), so it is kept wide.
     Nondet { n: u128, i: u128, lo: Option<u64> },
 }
@@ -227,6 +228,21 @@ pub(crate) struct Graph {
     pub(crate) source: Source,
     pub(crate) names: Vec<Option<String>>,
     pub(crate) events: Vec<Vec<Ev>>,
+}
+
+/// A `SEND` or `RECV` event's keys: exactly `want`, or `want` followed by `hidden`, whose only
+/// value is `true` (format 1 minor addition, HIDING-DESIGN §5). Returns whether it is hidden.
+fn hidden_of(e: &J, want: &[&str], at: &str) -> Result<bool, String> {
+    if e.keys() == want {
+        return Ok(false);
+    }
+    let mut with: Vec<&str> = want.to_vec();
+    with.push("hidden");
+    obj_keys(e, &with, "an event")?;
+    if e.get("hidden") != Some(&J::Bool(true)) {
+        return Err(format!("G1: hidden at {at} is not true"));
+    }
+    Ok(true)
 }
 
 fn obj_keys(v: &J, want: &[&str], what: &str) -> Result<(), String> {
@@ -368,7 +384,7 @@ pub(crate) fn check_graph(text: &str) -> Result<Graph, String> {
                 "TCREATE" => { obj_keys(e, &["e", "child"], "an event")?; Ev::TCreate(index(e.get("child"), "a created thread")?) }
                 "TJOIN" => { obj_keys(e, &["e", "child"], "an event")?; Ev::TJoin(index(e.get("child"), "a joined thread")?) }
                 "SEND" => {
-                    obj_keys(e, &["e", "to", "v"], "an event")?;
+                    let hidden = hidden_of(e, &["e", "to", "v"], &at())?;
                     let to = index(e.get("to"), "a destination")?;
                     let v = e.get("v").unwrap();
                     let opaque = matches!(v, J::Obj(m) if m.len() == 1 && m[0].0 == "opaque" && matches!(m[0].1, J::Str(_)));
@@ -377,10 +393,10 @@ pub(crate) fn check_graph(text: &str) -> Result<Graph, String> {
                     } else {
                         Some(normal_value(&v.to_value()).map_err(|e| format!("G8: the value at {}: {e}", at()))?)
                     };
-                    Ev::Send { to, v }
+                    Ev::Send { to, v, hidden }
                 }
                 "RECV" => {
-                    obj_keys(e, &["e", "mode", "rf"], "an event")?;
+                    let hidden = hidden_of(e, &["e", "mode", "rf"], &at())?;
                     let try_ = match e.get("mode").and_then(J::str) {
                         Some("try") => true,
                         Some("block") => false,
@@ -394,7 +410,7 @@ pub(crate) fn check_graph(text: &str) -> Result<Graph, String> {
                         )),
                         _ => return Err(format!("G5: rf at {}", at())),
                     };
-                    Ev::Recv { try_, rf }
+                    Ev::Recv { try_, rf, hidden }
                 }
                 "NONDET" => {
                     let lo = if e.get("lo").is_some() {

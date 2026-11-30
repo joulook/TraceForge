@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::event::Event;
-use crate::event_label::LabelEnum;
+use crate::event_label::{Annotation, LabelEnum, Visibility};
 use crate::exec_graph::ExecutionGraph;
 
 use super::execution_witness::{event_lines, EventLine};
@@ -178,6 +178,17 @@ pub(crate) fn source_of_manifest(path: &Path) -> Result<Option<String>, String> 
     Ok(Some(format!("{{\"root\":{},\"files\":{{{}}}}}", json_string(root), files.join(","))))
 }
 
+/// The graph file's hidden member (format 1 minor addition, HIDING-DESIGN §5): a send or receive
+/// marked invisible ends with `"hidden":true`; any other annotation writes nothing, so a program
+/// without hiding serializes byte-identically. `Default` and explicit `Visible` are not told apart.
+fn hidden_member(a: Annotation) -> &'static str {
+    if a == Annotation::Explicit(Visibility::Invisible) {
+        ",\"hidden\":true"
+    } else {
+        ""
+    }
+}
+
 /// Why a graph is not written.
 fn refused<T>(why: impl Into<String>) -> Result<T, String> {
     Err(why.into())
@@ -280,7 +291,7 @@ pub(crate) fn threads_json(g: &ExecutionGraph, visible: &[String]) -> Result<Str
                         // The value's own `Debug`, not its wrapper's.
                         Err(_) => format!("{{\"opaque\":{}}}", json_string(&format!("{:?}", s.val().val))),
                     };
-                    format!("{{\"e\":\"SEND\",\"to\":{to},\"v\":{v}}}")
+                    format!("{{\"e\":\"SEND\",\"to\":{to},\"v\":{v}{}}}", hidden_member(s.annotation()))
                 }
                 LabelEnum::RecvMsg(r) => {
                     let mode = if r.is_non_blocking() { "try" } else { "block" };
@@ -295,7 +306,7 @@ pub(crate) fn threads_json(g: &ExecutionGraph, visible: &[String]) -> Result<Str
                             format!("[{t},{k}]")
                         }
                     };
-                    format!("{{\"e\":\"RECV\",\"mode\":\"{mode}\",\"rf\":{rf}}}")
+                    format!("{{\"e\":\"RECV\",\"mode\":\"{mode}\",\"rf\":{rf}{}}}", hidden_member(r.annotation()))
                 }
                 LabelEnum::CToss(c) => format!("{{\"e\":\"NONDET\",\"n\":2,\"i\":{}}}", usize::from(c.result())),
                 LabelEnum::Choice(c) => {
