@@ -40,7 +40,7 @@ usage: conf-join [--merge] [--decide [--decide-budget N]] [--no-pairing-check]
   --no-pairing-check    skip the pairing check that runs before every join
   --check-pairing       run only the pairing check and print one line per failed or
                         warned check, with its contract row (C2, C3, C4, C6, C10, C13,
-                        C18), then `pairing: ok` or `pairing: failed (K checks)`
+                        C13u, C18), then `pairing: ok` or `pairing: failed (K checks)`
 
 Exit codes: 0 conforms (or no verdict), 1 a violation, 2 refused input or a failed
 pairing check. --check-pairing: 0 passed, 2 failed or unreadable input.

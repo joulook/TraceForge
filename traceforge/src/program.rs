@@ -180,7 +180,8 @@ Stable subcommands:
       PATH ends in /); --out and --graphs write its summary file and graph store.
       Before the run, the file is checked against the program as the pairing check of
       the join checks two files, except that C3 only compares the models (cd included)
-      and C13 is not checked; a failure refuses the run, and --no-pairing-check skips it.
+      and C13 and C13u are not checked; a failure refuses the run, and --no-pairing-check
+      skips it.
   replay --graph FILE [--report FILE] [--allow-source-change] [--allow-tool-change] [-- ARGS]
       Re-run the program once along a witness graph; exit 0 reproduced, 1 a deviation.
   conf [--engine stateful] [--witness PATH] [--stop-at-first] [--distinct] [--model M]

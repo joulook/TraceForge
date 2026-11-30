@@ -501,3 +501,277 @@ fn cjm_witness_dir_refusal_comes_after_the_check() {
     // The directory was not touched.
     assert_eq!(std::fs::read_dir(&wd).unwrap().count(), 1);
 }
+
+// ------------------------------------------------------------------ C13u --
+// Added by the tester (feat/c13u). C13u (SPEC.md §4 "Encoded names", §6.3, §7.2): a tag written
+// in one file with arity 0 and with a positive arity is a warning per file, specification first,
+// after both files are read and before the two-sided rows; a C13 failure whose sets differ gets
+// the C13u suffix when either set is mixed. Expected texts are written from §7.2's wording.
+
+/// §7.2's C13u warning row, as `--check-pairing` prints it.
+fn c13u_warning(tag: &str, arities: &str, side: &str) -> String {
+    format!("pairing: warning: C13u: the tag {tag} has the field arities {arities} in the {side}: one encoded name \
+             is written both with and without fields, which §4 forbids; rename one of the elements\n")
+}
+
+/// §7.2's C13 failure row, with the C13u suffix when `mixed` names a side.
+fn c13_failure(tag: &str, s: &str, i: &str, mixed: Option<&str>) -> String {
+    let suffix = mixed.map(|m| format!("; {tag} is used with and without fields in the {m} (C13u)")).unwrap_or_default();
+    format!("pairing: C13: the tag {tag} has the field arities {s} in the specification and {i} in the implementation{suffix}\n")
+}
+
+/// A tagged value: `{"t":T,"f":[fields]}`.
+fn tv(t: &str, fields: &[&str]) -> String {
+    format!("{{\"t\":{},\"f\":[{}]}}", serde_json::to_string(t).unwrap(), fields.join(","))
+}
+
+/// One C13u case: the two files' lines (under `HEAD`), the expected `--check-pairing` stdout and
+/// exit code.
+struct UCase {
+    name: &'static str,
+    spec: Vec<String>,
+    imp: Vec<String>,
+    expected: String,
+    code: i32,
+}
+
+fn c13u_cases() -> Vec<UCase> {
+    let q = |t: &str| serde_json::to_string(t).unwrap();
+    // `Canceled` as a one-field message and as a unit value inside another message (A2A's shape).
+    let msg = tv("Canceled", &["\"t1\""]);
+    let unit_in = tv("CancelOk", &["2", &tv("Canceled", &[])]);
+    let mixed_line = line(&msg, &unit_in);
+    let only_msg = line(&msg, "1");
+    let ok_tail = "pairing: ok\n";
+    vec![
+        // Mixed on both sides, equal sets: two warnings, specification first; C13 passes. The
+        // two arities come from two different lines of each file (the set is the file's).
+        UCase { name: "both-mixed-equal",
+            spec: vec![line(&msg, "1"), line("1", &unit_in)],
+            imp: vec![mixed_line.clone()],
+            expected: [c13u_warning(&q("Canceled"), "{0, 1}", "specification"),
+                c13u_warning(&q("Canceled"), "{0, 1}", "implementation"), ok_tail.into()].concat(),
+            code: 0 },
+        // Mixed in the specification only, the tag absent from the implementation: the C13u
+        // warning names the specification, then C13's one-sided warning (a two-sided row) after it.
+        UCase { name: "spec-mixed-spec-only",
+            spec: vec![mixed_line.clone()], imp: vec![line("1", "1")],
+            expected: [c13u_warning(&q("Canceled"), "{0, 1}", "specification"),
+                format!("pairing: warning: C13: the tag \"CancelOk\" (arities {{2}}) occurs only in the specification; the implementation never sends it, which the join does not count against it\n"),
+                format!("pairing: warning: C13: the tag \"Canceled\" (arities {{0, 1}}) occurs only in the specification; the implementation never sends it, which the join does not count against it\n"),
+                ok_tail.into()].concat(),
+            code: 0 },
+        UCase { name: "impl-mixed-impl-only",
+            spec: vec![line("1", "1")], imp: vec![mixed_line.clone()],
+            expected: [c13u_warning(&q("Canceled"), "{0, 1}", "implementation"),
+                format!("pairing: warning: C13: the tag \"CancelOk\" (arities {{2}}) occurs only in the implementation; the join reports the lines that carry it as uncovered\n"),
+                format!("pairing: warning: C13: the tag \"Canceled\" (arities {{0, 1}}) occurs only in the implementation; the join reports the lines that carry it as uncovered\n"),
+                ok_tail.into()].concat(),
+            code: 0 },
+        // Unequal sets, the specification's mixed: the C13 failure with the suffix naming it, and
+        // the specification's C13u warning (failures print before warnings).
+        UCase { name: "spec-mixed-unequal",
+            spec: vec![mixed_line.clone()], imp: vec![line(&msg, &tv("CancelOk", &["2", "3"]))],
+            expected: [c13_failure(&q("Canceled"), "{0, 1}", "{1}", Some("specification")),
+                c13u_warning(&q("Canceled"), "{0, 1}", "specification"), "pairing: failed (1 checks)\n".into()].concat(),
+            code: 2 },
+        UCase { name: "impl-mixed-unequal",
+            spec: vec![line("1", &unit_in)], imp: vec![mixed_line.clone()],
+            expected: [c13_failure(&q("Canceled"), "{0}", "{0, 1}", Some("implementation")),
+                c13u_warning(&q("Canceled"), "{0, 1}", "implementation"), "pairing: failed (1 checks)\n".into()].concat(),
+            code: 2 },
+        UCase { name: "both-mixed-unequal",
+            spec: vec![mixed_line.clone()],
+            imp: vec![line(&tv("Canceled", &["\"t1\"", "\"t2\""]), &unit_in)],
+            expected: [c13_failure(&q("Canceled"), "{0, 1}", "{0, 2}", Some("specification and the implementation")),
+                c13u_warning(&q("Canceled"), "{0, 1}", "specification"),
+                c13u_warning(&q("Canceled"), "{0, 2}", "implementation"), "pairing: failed (1 checks)\n".into()].concat(),
+            code: 2 },
+        // {0} against {1}: neither set holds 0 with a positive arity, so no suffix and no warning.
+        UCase { name: "unit-against-fields-no-suffix",
+            spec: vec![line("1", &unit_in)], imp: vec![line(&msg, &tv("CancelOk", &["2", "3"]))],
+            expected: c13_failure(&q("Canceled"), "{0}", "{1}", None) + "pairing: failed (1 checks)\n",
+            code: 2 },
+        // A value nested inside a message's field, in a list, at depth 3: the arity set {0, 1, 2}
+        // of `X` (S is the full set), on both sides, so C13 passes.
+        UCase { name: "nested-three-arities",
+            spec: vec![line(&tv("Msg", &[&format!("[{},{}]", tv("X", &[]), tv("W", &[&tv("X", &["1", "2"])]))]),
+                &tv("Box", &[&tv("X", &["7"])]))],
+            imp: vec![line(&tv("Msg", &[&format!("[{},{}]", tv("X", &[]), tv("W", &[&tv("X", &["1", "2"])]))]),
+                &tv("Box", &[&tv("X", &["7"])]))],
+            expected: [c13u_warning(&q("X"), "{0, 1, 2}", "specification"),
+                c13u_warning(&q("X"), "{0, 1, 2}", "implementation"), ok_tail.into()].concat(),
+            code: 0 },
+        // Two mixed tags in one file: one warning each (here in the tags' byte order; §7.2 does
+        // not fix the order among tags). An escaped tag name is printed as a JSON string.
+        UCase { name: "two-mixed-tags-escaped",
+            spec: vec![line(&tv("b\"q", &[&tv("b\"q", &[])]), &tv("A", &[&tv("A", &[])]))],
+            imp: vec![line(&tv("b\"q", &[&tv("b\"q", &[])]), &tv("A", &[&tv("A", &[])]))],
+            expected: [c13u_warning(&q("A"), "{0, 1}", "specification"), c13u_warning(&q("b\"q"), "{0, 1}", "specification"),
+                c13u_warning(&q("A"), "{0, 1}", "implementation"), c13u_warning(&q("b\"q"), "{0, 1}", "implementation"),
+                ok_tail.into()].concat(),
+            code: 0 },
+        // The order with the other warnings: C18 (while reading, specification then
+        // implementation), then C13u per file, then C13's one-sided warnings. (`Zed` sorts after `Tid`: line 2 is the
+        // `Tid` line in both files.)
+        UCase { name: "order-with-c18-and-c13",
+            spec: vec![line(&tv("Tid", &["1"]), &tv("Ok", &[&tv("Tid", &[])]))],
+            imp: vec![line(&tv("Tid", &["1"]), &tv("Ok", &[&tv("Tid", &[])])), line(&tv("Zed", &["1"]), "1")],
+            expected: [
+                "pairing: warning: C18: {S}: line 2: a value is tagged \"Tid\", the name of an identity type; if it is a process identity, the programs must send its role name instead\n".to_owned(),
+                "pairing: warning: C18: {S}: line 2: a value is tagged \"Tid\", the name of an identity type; if it is a process identity, the programs must send its role name instead\n".to_owned(),
+                "pairing: warning: C18: {I}: line 2: a value is tagged \"Tid\", the name of an identity type; if it is a process identity, the programs must send its role name instead\n".to_owned(),
+                "pairing: warning: C18: {I}: line 2: a value is tagged \"Tid\", the name of an identity type; if it is a process identity, the programs must send its role name instead\n".to_owned(),
+                c13u_warning(&q("Tid"), "{0, 1}", "specification"), c13u_warning(&q("Tid"), "{0, 1}", "implementation"),
+                "pairing: warning: C13: the tag \"Zed\" (arities {1}) occurs only in the implementation; the join reports the lines that carry it as uncovered\n".to_owned(),
+                ok_tail.into()].concat(),
+            code: 0 },
+        // Clean files. Only positive arities {1, 2}: no C13u.
+        UCase { name: "positive-only",
+            spec: vec![line(&tv("Req", &["1"]), &tv("Req", &["1", "2"]))],
+            imp: vec![line(&tv("Req", &["1"]), &tv("Req", &["1", "2"]))],
+            expected: ok_tail.into(), code: 0 },
+        // Only arity 0, as a message and nested: no C13u.
+        UCase { name: "zero-only",
+            spec: vec![line(&tv("Ping", &[]), &tv("Ok", &[&tv("Ping", &[])]))],
+            imp: vec![line(&tv("Ping", &[]), &tv("Ok", &[&tv("Ping", &[])]))],
+            expected: ok_tail.into(), code: 0 },
+        // An optional's two encoded names, `None` (no fields) and `Some` (one): distinct names.
+        UCase { name: "none-and-some",
+            spec: vec![line(&tv("None", &[]), &tv("Some", &["1"]))],
+            imp: vec![line(&tv("None", &[]), &tv("Some", &["1"]))],
+            expected: ok_tail.into(), code: 0 },
+        // The mixed tag only in a line the reader refuses (an unknown key): it contributes
+        // nothing, so no C13u, and `Canceled`'s tags are not one-sided warnings either.
+        UCase { name: "mixed-only-in-refused-line",
+            spec: vec![line("1", "1"), mixed_line.replacen('{', "{\"x\":0,", 1)],
+            imp: vec![line("1", "1")],
+            expected: ok_tail.into(), code: 0 },
+        // Arity 0 in an accepted line, the positive arity only in a refused one: the file's set is
+        // {0}, so no C13u; the implementation also has {0}, so C13 passes.
+        UCase { name: "mixed-across-a-refused-line",
+            spec: vec![line("1", &unit_in), only_msg.replacen('{', "{\"x\":0,", 1)],
+            imp: vec![line("1", &unit_in)],
+            expected: ok_tail.into(), code: 0 },
+    ]
+}
+
+/// The case's files, each line list in byte order (so `--merge` sees sorted files).
+fn ucase_files(dir: &Path, c: &UCase) -> (PathBuf, PathBuf) {
+    let sorted = |ls: &[String]| { let mut v = ls.to_vec(); v.sort(); v };
+    (write(dir, &format!("c13u-{}-spec.jsonl", c.name), HEAD, &sorted(&c.spec)),
+     write(dir, &format!("c13u-{}-impl.jsonl", c.name), HEAD, &sorted(&c.imp)))
+}
+
+fn ucase_expected(c: &UCase, s: &Path, i: &Path) -> String {
+    c.expected.replace("{S}", s.to_str().unwrap()).replace("{I}", i.to_str().unwrap())
+}
+
+/// `--check-pairing` on each C13u case (also under --merge and --decide: C13u does not depend on
+/// either), stdout exactly, stderr empty.
+#[test]
+fn c13u_check_pairing_rows() {
+    let dir = scratch();
+    let mut bad = Vec::new();
+    for c in c13u_cases() {
+        let (s, i) = ucase_files(&dir, &c);
+        let want = ucase_expected(&c, &s, &i);
+        for flags in [vec![], vec!["--merge"], vec!["--decide"]] {
+            let mut a: Vec<&str> = vec!["--check-pairing"];
+            a.extend(flags.iter());
+            a.extend([s.to_str().unwrap(), i.to_str().unwrap()]);
+            let (o, e, code) = conf_join(&a);
+            if (o.as_str(), e.as_str(), code) != (want.as_str(), "", c.code) {
+                bad.push(format!("{} {flags:?}: exit {code}\n{o}{e}--- want exit {}\n{want}", c.name, c.code));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The check before a join: a passing case prints its warnings (C13u included) on stderr with
+/// conf-join's prefix, then the join runs as with `--no-pairing-check`; a failing case prints
+/// only its failures (with the C13u suffix) and refuses the join, no warning.
+#[test]
+fn c13u_before_the_join() {
+    let dir = scratch();
+    let mut bad = Vec::new();
+    for c in c13u_cases() {
+        let (s, i) = ucase_files(&dir, &c);
+        let want = ucase_expected(&c, &s, &i);
+        for flags in [vec![], vec!["--merge"]] {
+            let mut a: Vec<&str> = flags.clone();
+            a.extend([s.to_str().unwrap(), i.to_str().unwrap()]);
+            let (o, e, code) = conf_join(&a);
+            let mut n = vec!["--no-pairing-check"];
+            n.extend(a.iter());
+            let (o2, e2, code2) = conf_join(&n);
+            let ok = if c.code == 0 {
+                let warn: String = want.lines().filter(|l| l.starts_with("pairing: warning:"))
+                    .map(|l| format!("conf-join: {l}\n")).collect();
+                (code, e.clone(), untimed(&o)) == (code2, format!("{warn}{e2}"), untimed(&o2))
+            } else {
+                let rows: Vec<&str> = want.lines()
+                    .filter(|l| !l.starts_with("pairing: warning:") && !l.starts_with("pairing: failed")).collect();
+                let mut we: String = rows.iter().map(|l| format!("conf-join: {l}\n")).collect();
+                we.push_str(&format!("conf-join: refused: the pairing check failed ({} checks; --no-pairing-check skips it)\n", rows.len()));
+                code == 2 && e == we && o.starts_with("--- measurements")
+            };
+            if !ok {
+                bad.push(format!("{} {flags:?}: exit {code}\n--- stderr\n{e}--- no-check exit {code2}\n{e2}--- want\n{want}", c.name));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A header the reader refuses, on either side, with mixed tags in both files: the check stops
+/// with the reader's refusal only, no C13u warning, in `--check-pairing` and before the join.
+#[test]
+fn c13u_a_refused_header_gives_no_warning() {
+    let dir = scratch();
+    let bad = head_with(&[("\"encoding\":1", "\"x\":1,\"encoding\":1")]);
+    let mixed = vec![line(&tv("Canceled", &["\"t1\""]), &tv("CancelOk", &["2", &tv("Canceled", &[])]))];
+    for bad_side in ["spec", "impl"] {
+        let (sh, ih) = if bad_side == "spec" { (bad.as_str(), HEAD) } else { (HEAD, bad.as_str()) };
+        let s = write(&dir, &format!("c13u-h-{bad_side}-s.jsonl"), sh, &mixed);
+        let i = write(&dir, &format!("c13u-h-{bad_side}-i.jsonl"), ih, &mixed);
+        let (ss, is) = (s.to_str().unwrap(), i.to_str().unwrap());
+        let refused = if bad_side == "spec" { ss } else { is };
+        let want = format!("conf-join: refused: {refused}: line 1: unknown header key `x` (neither writer emits it)\n");
+        assert_eq!(conf_join(&["--check-pairing", ss, is]), (String::new(), want.clone(), 2), "{bad_side}: --check-pairing");
+        for flags in [vec![], vec!["--merge"]] {
+            let mut a: Vec<&str> = flags.clone();
+            a.extend([ss, is]);
+            let (_, e, code) = conf_join(&a);
+            assert_eq!((code, e.as_str()), (2, want.as_str()), "{bad_side} {flags:?}: the join");
+        }
+    }
+}
+
+/// The A2A exports (experiment 4, n,col-a,part-taskw,done-yes): two real lines of each file,
+/// excerpted (the specification's lines 273413 and 602287 of 1.4 GB, equal to the
+/// implementation's lines 3 and 325). `Working`, `Completed` and `Canceled` are each a `State`
+/// unit variant and a one-field executor message (msgs.rs:24-29, :86-90): three C13u warnings
+/// per file, specification first; the sets are equal, so C13 passes and the join conforms.
+#[test]
+fn c13u_a2a_exports_warn_on_working_completed_canceled() {
+    let s = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/c13u_a2a_spec.jsonl");
+    let i = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/c13u_a2a_impl.jsonl");
+    let warns: String = ["specification", "implementation"].iter().flat_map(|side| {
+        ["Canceled", "Completed", "Working"].map(|t| c13u_warning(&format!("\"{t}\""), "{0, 1}", side))
+    }).collect();
+    assert_eq!(conf_join(&["--check-pairing", s, i]), (format!("{warns}pairing: ok\n"), String::new(), 0));
+    let (o, e, code) = conf_join(&[s, i]);
+    let prefixed: String = warns.lines().map(|l| format!("conf-join: {l}\n")).collect();
+    assert_eq!((code, e.as_str()), (0, prefixed.as_str()), "{o}");
+    assert!(o.contains("verdict: conforms\n"), "{o}");
+}
+
+/// `--help` names C13u among the rows `--check-pairing` prints.
+#[test]
+fn c13u_in_the_help_text() {
+    let (o, e, code) = conf_join(&["--help"]);
+    assert_eq!((code, e.as_str()), (0, ""));
+    assert!(o.contains("with its contract row (C2, C3, C4, C6, C10, C13,\n                        C13u, C18), then `pairing: ok`"), "{o}");
+}

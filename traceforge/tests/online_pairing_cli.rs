@@ -254,3 +254,39 @@ fn causal_runs_and_a_cd_spec_against_fifo_is_one_row() {
     assert_eq!((c, t.as_str(), warn), (2, concat!("program: pairing: C3: the two models differ: cd and p2p\n",
         "program: refused: the pairing check failed (1 checks; --no-pairing-check skips it)\n"), vec![]));
 }
+
+/// Added by the tester (feat/c13u). `online --spec` does not check C13u (SPEC.md §6.3: "As with
+/// C13, TraceForge `online` does not check it"): a specification whose `M` is written both with
+/// and without fields (`M(M)`, the inner one a unit value) gives no pairing warning, and the run is
+/// as with `--no-pairing-check`. conf-join's check on the same file warns, so the file is mixed.
+#[test]
+fn c13u_online_does_not_check_it() {
+    let env = Env::new("tf_online_pairing_c13u");
+    let spec = env.spec("tagged");
+    let text = std::fs::read_to_string(&spec).unwrap();
+    let s = env.write("c13u.jsonl", &edit(&text, "{\"t\":\"M\",\"f\":[1]}", "{\"t\":\"M\",\"f\":[{\"t\":\"M\",\"f\":[]}]}"));
+    let ss = s.to_str().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_conf-join")).args(["--check-pairing", ss, ss]).output().unwrap();
+    let w = |side: &str| format!("pairing: warning: C13u: the tag \"M\" has the field arities {{0, 1}} in the {side}: one \
+        encoded name is written both with and without fields, which §4 forbids; rename one of the elements\n");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(),
+        format!("{}{}pairing: ok\n", w("specification"), w("implementation")), "conf-join warns on the file");
+    for variant in ["tagged", "two"] {
+        let (t1, w1, c1) = env.run(&online(&s, variant, &[]));
+        let (t2, w2, c2) = env.run(&online(&s, variant, &["--no-pairing-check"]));
+        assert_eq!(w1, Vec::<String>::new(), "{variant}: no C13u (or other) pairing warning");
+        assert_eq!(w2, Vec::<String>::new(), "{variant}");
+        assert!(!t1.contains("C13u"), "{variant}: {t1}");
+        assert_eq!((c1, unmeasured(&t1)), (c2, unmeasured(&t2)), "{variant}: the run");
+        assert_ne!(c1, 2, "{variant}: the run ran: {t1}");
+    }
+}
+
+/// The program's help says that C13 and C13u are not checked by `online --spec`.
+#[test]
+fn c13u_in_the_program_help() {
+    let env = Env::new("tf_online_pairing_c13u_help");
+    let (t, _, c) = env.run(&["--help"]);
+    assert_eq!(c, 0, "{t}");
+    assert!(t.contains("and C13 and C13u are not checked; a failure refuses the run, and --no-pairing-check\n      skips it."), "{t}");
+}
