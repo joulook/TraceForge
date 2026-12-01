@@ -61,6 +61,11 @@ pub(crate) struct LineSpill {
     chunk_bytes: usize,
     chunks: Vec<PathBuf>,
     fan_in: usize,
+    /// Test-only: the most bytes buffered before a flush, and the chunks written.
+    #[cfg(test)]
+    pub(crate) peak_bytes: usize,
+    #[cfg(test)]
+    pub(crate) chunks_written: usize,
 }
 
 impl LineSpill {
@@ -80,6 +85,10 @@ impl LineSpill {
             chunk_bytes,
             chunks: Vec::new(),
             fan_in: FAN_IN,
+            #[cfg(test)]
+            peak_bytes: 0,
+            #[cfg(test)]
+            chunks_written: 0,
         })
     }
 
@@ -102,6 +111,10 @@ impl LineSpill {
                 v.insert(shape);
                 self.bytes += line.len() + 1;
                 self.buf.push(line);
+                #[cfg(test)]
+                {
+                    self.peak_bytes = self.peak_bytes.max(self.bytes);
+                }
                 if self.bytes >= self.chunk_bytes {
                     self.flush()?;
                 }
@@ -124,6 +137,10 @@ impl LineSpill {
         w.into_inner().map_err(|e| e.into_error())?;
         self.bytes = 0;
         self.chunks.push(p);
+        #[cfg(test)]
+        {
+            self.chunks_written += 1;
+        }
         Ok(())
     }
 

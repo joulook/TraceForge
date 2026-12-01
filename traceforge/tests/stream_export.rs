@@ -516,7 +516,7 @@ fn failure_cleanup_after_a_refusal() {
 
 #[test]
 fn refusals() {
-    const MSG: &str = "--stream requires export, --threads 1 and no --graphs";
+    const MSG: &str = "--stream requires export and no --graphs";
     let d = scratch();
     let out = d.join("r.jsonl");
     let o = out.to_str().unwrap();
@@ -530,28 +530,6 @@ fn refusals() {
         vec!["count", "impl", "--stream", "--", "mixed"],
         vec!["conf", "--stream", "--", "mixed"],
         vec!["online", "--spec", s, "--stream", "--", "mixed"],
-        vec![
-            "export",
-            "spec",
-            "--out",
-            o,
-            "--threads",
-            "2",
-            "--stream",
-            "--",
-            "mixed",
-        ],
-        vec![
-            "export",
-            "spec",
-            "--stream",
-            "--threads",
-            "2",
-            "--out",
-            o,
-            "--",
-            "mixed",
-        ],
         vec![
             "export", "spec", "--out", o, "--stream", "--graphs", gp, "--", "mixed",
         ],

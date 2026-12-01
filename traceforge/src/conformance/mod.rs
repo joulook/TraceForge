@@ -613,6 +613,8 @@ mod model_default_tests;
 #[cfg(test)]
 mod export_p_tests;
 #[cfg(test)]
+mod export_p_stream_tests;
+#[cfg(test)]
 mod meas_keys_tests;
 #[cfg(test)]
 mod online_p_tests;

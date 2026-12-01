@@ -92,8 +92,32 @@ thread_local! {
     static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
 }
 
+/// The merged lines: the in-memory map, or (`export --stream --threads N`) the line spill, which keeps
+/// a 128-bit hash per distinct line and spills the lines to sorted chunks (`line_spill.rs`).
+enum Merged {
+    Map(HashMap<String, Record>),
+    Spill(super::line_spill::LineSpill, usize),
+}
+
+/// Empties the merged lines when dropped, so that a spill (and its chunk directory) never outlives
+/// the export call: on a return the value was already taken out; on a panic unwinding through the
+/// run, this drop takes it, while the pool's cached `Must`s may keep `Shared` alive longer.
+struct TakeMergedOnDrop(Arc<Shared>);
+
+impl Drop for TakeMergedOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.0.merged.lock() {
+            *m = Merged::Map(HashMap::new());
+        }
+    }
+}
+
 struct Shared {
-    merged: Mutex<HashMap<String, Record>>,
+    merged: Mutex<Merged>,
+    #[cfg(test)]
+    spill_fail_at: Option<usize>,
+    #[cfg(test)]
+    spill_adds: std::sync::atomic::AtomicUsize,
     acc: Mutex<Acc>,
     /// The first refusal; the only thing that cancels the token outside a test.
     first: Mutex<Option<ExportError>>,
@@ -116,16 +140,53 @@ impl Shared {
     /// By move, under one lock; a line already there keeps its record.
     fn flush(&self, lines: HashMap<String, Record>) {
         let mut collision = None;
+        let mut io = None;
         {
             let mut merged = self.merged.lock().expect("conformance: export-p's lines");
-            for (line, r) in lines {
-                match merged.entry(line) {
-                    Entry::Vacant(e) => {
-                        e.insert(r);
+            match &mut *merged {
+                Merged::Map(merged) => {
+                    for (line, r) in lines {
+                        match merged.entry(line) {
+                            Entry::Vacant(e) => {
+                                e.insert(r);
+                            }
+                            Entry::Occupied(e) => {
+                                if e.get().hash != r.hash && collision.is_none() {
+                                    collision = Some(e.key().clone());
+                                }
+                            }
+                        }
                     }
-                    Entry::Occupied(e) => {
-                        if e.get().hash != r.hash && collision.is_none() {
-                            collision = Some(e.key().clone());
+                }
+                Merged::Spill(sp, bytes) => {
+                    for (line, r) in lines {
+                        let len = line.len();
+                        // Test seam: an injected failure takes the same result branch as a
+                        // failed write of the spill.
+                        #[cfg(test)]
+                        let injected = {
+                            let n = self.spill_adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            self.spill_fail_at.is_some_and(|k| n >= k)
+                        };
+                        #[cfg(not(test))]
+                        let injected = false;
+                        let added = if injected {
+                            Err(std::io::Error::other("injected spill failure (test seam)"))
+                        } else {
+                            sp.add(line.clone(), r.hash)
+                        };
+                        match added {
+                            Ok(super::line_spill::Added::New) => *bytes += len,
+                            Ok(super::line_spill::Added::Seen) => {}
+                            Ok(super::line_spill::Added::Collision) => {
+                                if collision.is_none() {
+                                    collision = Some(line);
+                                }
+                            }
+                            Err(e) => {
+                                io = Some(e.to_string());
+                                break;
+                            }
                         }
                     }
                 }
@@ -133,6 +194,9 @@ impl Shared {
         }
         if let Some(line) = collision {
             self.refuse(ExportError::Collision { line });
+        }
+        if let Some(e) = io {
+            self.refuse(ExportError::Io(e));
         }
     }
 }
@@ -143,6 +207,12 @@ pub(crate) struct ExportPSeams {
     /// Cancel the token at this many completions, with no refusal.
     #[cfg(test)]
     pub(crate) cancel_at: Option<usize>,
+    /// `--stream`: the spill's chunk size in bytes (default `line_spill::CHUNK_BYTES`).
+    #[cfg(test)]
+    pub(crate) chunk_bytes: Option<usize>,
+    /// `--stream`: the spill's adds fail with an I/O error from this many lines on.
+    #[cfg(test)]
+    pub(crate) spill_fail_at: Option<usize>,
 }
 
 /// An export and what it held at its largest.
@@ -152,6 +222,12 @@ pub(crate) struct ExportPRun {
     pub(crate) max_worker_lines: usize,
     /// The distinct lines' UTF-8 bytes, the merged map's strings.
     pub(crate) merged_bytes: usize,
+    /// Test-only, `--stream`: the spill's peak buffered bytes and the chunks it wrote
+    /// before the final merge.
+    #[cfg(test)]
+    pub(crate) spill_peak_bytes: usize,
+    #[cfg(test)]
+    pub(crate) spill_chunks: usize,
 }
 
 /// One completion: its line under its own graph's names.
@@ -214,6 +290,22 @@ where
     export_partitioned_with(cc, program, header, path, ExportPSeams::default()).map(|r| r.stats)
 }
 
+/// `export --stream --threads N`: [`export_partitioned`] with the merged lines spilled to sorted
+/// chunks beside the output and merged at the end (`line_spill.rs`), instead of held in memory. The
+/// file is the in-memory partitioned export's; only a 128-bit hash per distinct line (and its
+/// shape hash) is held, besides the workers' maps (each at most `flush_entries` lines).
+pub(crate) fn export_partitioned_stream<P>(
+    cc: &ConfConfig,
+    program: P,
+    header: &ExportHeader,
+    path: &Path,
+) -> Result<ExportStats, ExportError>
+where
+    P: Fn() + Send + Sync + 'static,
+{
+    export_partitioned_inner(cc, program, header, path, ExportPSeams::default(), true).map(|r| r.stats)
+}
+
 /// [`export_partitioned`] with the test seam and the storage record.
 pub(crate) fn export_partitioned_with<P>(
     cc: &ConfConfig,
@@ -221,6 +313,20 @@ pub(crate) fn export_partitioned_with<P>(
     header: &ExportHeader,
     path: &Path,
     seams: ExportPSeams,
+) -> Result<ExportPRun, ExportError>
+where
+    P: Fn() + Send + Sync + 'static,
+{
+    export_partitioned_inner(cc, program, header, path, seams, false)
+}
+
+pub(crate) fn export_partitioned_inner<P>(
+    cc: &ConfConfig,
+    program: P,
+    header: &ExportHeader,
+    path: &Path,
+    seams: ExportPSeams,
+    stream: bool,
 ) -> Result<ExportPRun, ExportError>
 where
     P: Fn() + Send + Sync + 'static,
@@ -240,7 +346,23 @@ where
 
     let cancel = Arc::new(CancelToken::new());
     let shared = Arc::new(Shared {
-        merged: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        spill_fail_at: seams.spill_fail_at,
+        #[cfg(test)]
+        spill_adds: std::sync::atomic::AtomicUsize::new(0),
+        merged: Mutex::new(if stream {
+            #[cfg(test)]
+            let chunk_bytes = seams.chunk_bytes.unwrap_or(super::line_spill::CHUNK_BYTES);
+            #[cfg(not(test))]
+            let chunk_bytes = super::line_spill::CHUNK_BYTES;
+            Merged::Spill(
+                super::line_spill::LineSpill::new(path, chunk_bytes)
+                    .map_err(|e| ExportError::Io(format!("{}: {e}", path.display())))?,
+                0,
+            )
+        } else {
+            Merged::Map(HashMap::new())
+        }),
         acc: Mutex::new(Acc::default()),
         first: Mutex::new(None),
         cancel: Arc::clone(&cancel),
@@ -382,7 +504,17 @@ where
     let run_started = Instant::now();
     // Returns only when every task ran its queue to the end, or returned at its
     // poll after the cancel; a panic is re-raised by the runner after cleanup.
+    let take_on_unwind = TakeMergedOnDrop(Arc::clone(&shared));
     let run = verify_partitioned_rayon_with(config, program, hooks);
+    // Taken out at once, so that on every return below the spill (`--stream`) is dropped here, its
+    // chunk directory removed before this call returns: the pool's cached `Must`s keep `shared`
+    // alive on their own time, and a late drop would remove a later run's directory of the same name.
+    let merged = std::mem::replace(
+        &mut *shared.merged.lock().expect("conformance: export-p's lines"),
+        Merged::Map(HashMap::new()),
+    );
+    // Only after the take: the guard then empties an already empty map.
+    drop(take_on_unwind);
     if let Some(reason) = run.stats.threshold {
         return Err(ExportError::Threshold(reason));
     }
@@ -410,7 +542,37 @@ where
     if shared.cancel.is_cancelled() {
         return Err(ExportError::NotExhausted("cancelled".to_string()));
     }
-    let merged = std::mem::take(&mut *shared.merged.lock().expect("conformance: export-p's lines"));
+    let merged = match merged {
+        Merged::Map(m) => m,
+        Merged::Spill(sp, merged_bytes) => {
+            let export_started = Instant::now();
+            let text = header_line(header, &names, &roles, model);
+            #[cfg(test)]
+            let (spill_peak_bytes, spill_chunks) = (sp.peak_bytes, sp.chunks_written);
+            let count = sp.finish(path, &text).map_err(ExportError::Io)?;
+            let export_ms = export_started.elapsed().as_millis();
+            return Ok(ExportPRun {
+                stats: ExportStats {
+                    lines: count,
+                    orders_held: count,
+                    spec_graphs: acc.graphs,
+                    executions: acc.executions,
+                    explore_ms,
+                    summarise_ms: acc.summarise.as_millis(),
+                    export_ms,
+                    graphs_complete: acc.complete,
+                    graphs_blocked: acc.blocked,
+                    shape: acc.shape,
+                },
+                max_worker_lines: acc.max_worker_lines,
+                merged_bytes,
+                #[cfg(test)]
+                spill_peak_bytes,
+                #[cfg(test)]
+                spill_chunks,
+            });
+        }
+    };
 
     let export_started = Instant::now();
     let mut lines: Vec<(String, Record)> = merged.into_iter().collect();
@@ -440,5 +602,9 @@ where
         },
         max_worker_lines: acc.max_worker_lines,
         merged_bytes,
+        #[cfg(test)]
+        spill_peak_bytes: 0,
+        #[cfg(test)]
+        spill_chunks: 0,
     })
 }

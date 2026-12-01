@@ -174,7 +174,7 @@ Stable subcommands:
       (one graph per summary line; --graphs-limit N keeps the first N).
       --only-blocked (sequential, without --graphs): only the blocked executions' lines;
       the others are counted, not summarised; the header says `enumeration: bounded`.
-      --stream (sequential, without --graphs): the lines go to disk as they are produced
+      --stream (without --graphs; also in parallel): the lines go to disk as they are produced
       and are merged in byte order at the end; per distinct line two 128-bit hashes (the
       line's and its shape's) stay in memory, and the summaries of lines that name threads.
   online --spec FILE [--out FILE [--program S] [--size S] [--graphs PATH [--graphs-limit N]]]
@@ -346,8 +346,8 @@ fn check_witness(cmd: &str, o: &Opts) -> Result<(), String> {
     if o.only_blocked && (cmd != "export" || o.threads > 1 || o.graphs.is_some()) {
         return Err("--only-blocked requires export, --threads 1 and no --graphs".to_owned());
     }
-    if o.stream && (cmd != "export" || o.threads > 1 || o.graphs.is_some()) {
-        return Err("--stream requires export, --threads 1 and no --graphs".to_owned());
+    if o.stream && (cmd != "export" || o.graphs.is_some()) {
+        return Err("--stream requires export and no --graphs".to_owned());
     }
     if o.no_pairing_check && cmd != "online" {
         return Err("--no-pairing-check requires online".to_owned());
@@ -795,7 +795,11 @@ fn run_named_roles(
                 eprintln!("{w}");
             }
             let (r, report) = if o.threads > 1 {
-                let r = export_p::export_partitioned(&cc, move || f(), &header, Path::new(&out));
+                let r = if o.stream {
+                    export_p::export_partitioned_stream(&cc, move || f(), &header, Path::new(&out))
+                } else {
+                    export_p::export_partitioned(&cc, move || f(), &header, Path::new(&out))
+                };
                 // `--graphs-limit 0` (checked above): the identity line, with the export's header.
                 let report = match (&r, &store) {
                     (Ok(_), Some(st)) => Some(
