@@ -172,6 +172,11 @@ Stable subcommands:
          [--model M] [--seed N] [-- ARGS]
       Write the side's summary file; with --graphs, also its witness graph store
       (one graph per summary line; --graphs-limit N keeps the first N).
+      --only-blocked (sequential, without --graphs): only the blocked executions' lines;
+      the others are counted, not summarised; the header says `enumeration: bounded`.
+      --stream (sequential, without --graphs): the lines go to disk as they are produced
+      and are merged in byte order at the end; per distinct line two 128-bit hashes (the
+      line's and its shape's) stay in memory, and the summaries of lines that name threads.
   online --spec FILE [--out FILE [--program S] [--size S] [--graphs PATH [--graphs-limit N]]]
          [--witness PATH] [--stop-at-first] [--budget N] [--no-pairing-check] [--model M]
          [--seed N] [-- ARGS]
@@ -219,6 +224,8 @@ struct Opts {
     engine: String,
     threads: usize,
     stop_at_first: bool,
+    only_blocked: bool,
+    stream: bool,
     distinct: bool,
     out: Option<String>,
     witness: Option<String>,
@@ -245,6 +252,8 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
         engine: "stateful".to_string(),
         threads: 1,
         stop_at_first: false,
+        only_blocked: false,
+        stream: false,
         distinct: false,
         out: None,
         witness: None,
@@ -298,6 +307,8 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
                 }
             }
             "--stop-at-first" => o.stop_at_first = true,
+            "--only-blocked" => o.only_blocked = true,
+            "--stream" => o.stream = true,
             "--distinct" => o.distinct = true,
             "--audit-graphs" => {
                 o.graph_audit = Some(Default::default());
@@ -332,6 +343,12 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
 }
 
 fn check_witness(cmd: &str, o: &Opts) -> Result<(), String> {
+    if o.only_blocked && (cmd != "export" || o.threads > 1 || o.graphs.is_some()) {
+        return Err("--only-blocked requires export, --threads 1 and no --graphs".to_owned());
+    }
+    if o.stream && (cmd != "export" || o.threads > 1 || o.graphs.is_some()) {
+        return Err("--stream requires export, --threads 1 and no --graphs".to_owned());
+    }
     if o.no_pairing_check && cmd != "online" {
         return Err("--no-pairing-check requires online".to_owned());
     }
@@ -800,6 +817,8 @@ fn run_named_roles(
                     Path::new(&out),
                     interchange::ExportSeams::default(),
                     store,
+                    o.only_blocked,
+                    o.stream,
                 )
             };
             // A refusal before the run (`NotSet`, `Model`) prints no block.
@@ -905,7 +924,10 @@ fn run_named_roles(
                 "--graphs",
                 "--graphs-limit",
             ];
-            let flags = ["--stop-at-first", "--dump-large-graph", "--audit-graphs", "--no-pairing-check"];
+            let flags = [
+                "--stop-at-first", "--dump-large-graph", "--audit-graphs", "--no-pairing-check",
+                "--only-blocked", "--stream",
+            ];
             if let Some(a) = foreign_option(&args[1..], &valued, &flags) {
                 return fail(format!("online does not take `{a}`"));
             }

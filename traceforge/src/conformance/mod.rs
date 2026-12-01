@@ -274,6 +274,7 @@ pub(crate) mod diagnose;
 pub(crate) mod flat;
 pub(crate) mod gated;
 pub(crate) mod export_p;
+pub(crate) mod line_spill;
 pub(crate) mod interchange;
 pub(crate) mod pairing;
 pub(crate) mod shape;
@@ -388,6 +389,7 @@ pub use interchange::{
     JoinError, JoinReport, MergeStats,
 };
 pub use decide::DEFAULT_DECIDE_BUDGET;
+pub use sig::register_value_hash;
 pub use pairing::{
     check_pairing, check_pairing_keep, check_pairing_program, PairingItem, PairingOpts, PairingReport, ProgramSide,
 };

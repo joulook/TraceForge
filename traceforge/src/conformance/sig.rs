@@ -299,15 +299,96 @@ pub(crate) fn with_test_key(key: fn(&Sig) -> u64, run: impl FnOnce()) {
 // TypeId selects a concrete downcast; neither rendering nor type_name is read.
 type ValueHash = fn(&dyn std::any::Any, &mut DefaultHasher);
 
-fn value_hashers() -> &'static HashMap<std::any::TypeId, ValueHash> {
-    use std::any::{Any, TypeId};
-    static HASHERS: std::sync::OnceLock<HashMap<TypeId, ValueHash>> =
-        std::sync::OnceLock::new();
-    fn add<T: Hash + 'static>(map: &mut HashMap<TypeId, ValueHash>) {
-        fn hash<T: Hash + 'static>(value: &dyn Any, h: &mut DefaultHasher) {
-            value.downcast_ref::<T>().expect("conformance: typed value hash").hash(h);
+type HasherSet = HashMap<std::any::TypeId, ValueHash>;
+
+/// The value-hasher set and the program types registered for it. The set is
+/// built once, at its first lookup (the first value key of a signature that
+/// holds a value): the fixed set, plus every type registered before. The
+/// registration lock is held from before the build until the set is
+/// published, so a registration either lands in the set or, once the set is
+/// published, panics; none is lost in between.
+pub(crate) struct Registry {
+    hashers: std::sync::OnceLock<HasherSet>,
+    registered: std::sync::Mutex<Vec<(std::any::TypeId, ValueHash)>>,
+}
+
+impl Registry {
+    pub(crate) const fn new() -> Self {
+        Registry {
+            hashers: std::sync::OnceLock::new(),
+            registered: std::sync::Mutex::new(Vec::new()),
         }
-        map.insert(TypeId::of::<T>(), hash::<T>);
+    }
+
+    /// [`register_value_hash`] on this registry. The panic comes after the
+    /// guard is released, so it never poisons the registry.
+    pub(crate) fn register<T: Hash + 'static>(&self) {
+        let mut r = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        if self.hashers.get().is_some() {
+            drop(r);
+            panic!(
+                "conformance: register_value_hash::<{}> after the first value key",
+                std::any::type_name::<T>()
+            );
+        }
+        r.push((std::any::TypeId::of::<T>(), typed_hash::<T>));
+    }
+
+    /// The set, built by `fixed` plus the registered types at the first call.
+    /// `between` runs after the registrations are read and before the set is
+    /// published (a no-op in production; tests use it to place a concurrent
+    /// registration in that window).
+    pub(crate) fn get_with(&self, fixed: impl FnOnce() -> HasherSet, between: impl FnOnce()) -> &HasherSet {
+        if let Some(h) = self.hashers.get() {
+            return h;
+        }
+        let registered = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        self.hashers.get_or_init(|| {
+            let mut map = fixed();
+            for &(id, f) in registered.iter() {
+                map.entry(id).or_insert(f);
+            }
+            between();
+            map
+        })
+    }
+}
+
+static REGISTRY: Registry = Registry::new();
+
+fn typed_hash<T: Hash + 'static>(value: &dyn std::any::Any, h: &mut DefaultHasher) {
+    value.downcast_ref::<T>().expect("conformance: typed value hash").hash(h);
+}
+
+/// Adds a program's message type to the value-key hashers, so that
+/// signatures holding its values are split by value within a shape bucket
+/// instead of sharing one chain (each insertion and query then compares
+/// against the signatures of its own chain only, not the whole bucket).
+///
+/// `T`'s `Hash` must agree with its `PartialEq` (`a == b` implies equal
+/// hashes); a hash that separates equal values would put one signature in
+/// two chains. The key only selects the chain: equality is still decided by
+/// `Sig ==`, so an export's lines, ids and order are unchanged.
+///
+/// Call it before the first exploration (in `main`): the set is fixed at the
+/// first lookup of a value's hasher (the first value key of a signature that
+/// holds a value; keys of signatures without values do not fix it, and do not
+/// depend on it). A later call panics, as a call after the set is fixed
+/// would leave earlier and later keys of one signature unequal. A type of the
+/// fixed set is kept with its own hasher.
+pub fn register_value_hash<T: Hash + 'static>() {
+    REGISTRY.register::<T>();
+}
+
+fn value_hashers() -> &'static HasherSet {
+    REGISTRY.get_with(fixed_hashers, || ())
+}
+
+/// The fixed EI-0.2 set (above).
+pub(crate) fn fixed_hashers() -> HasherSet {
+    use std::any::TypeId;
+    fn add<T: Hash + 'static>(map: &mut HashMap<TypeId, ValueHash>) {
+        map.insert(TypeId::of::<T>(), typed_hash::<T>);
     }
     macro_rules! scalars {
         ($m:ident, $($arg:tt)*) => {
@@ -334,13 +415,11 @@ fn value_hashers() -> &'static HashMap<std::any::TypeId, ValueHash> {
               scalars!(seconds, $map, $t);)*
         };
     }
-    HASHERS.get_or_init(|| {
-        let mut map = HashMap::new();
-        scalars!(firsts, map);
-        // A file's decoded values (`conf-join`, the decided post-pass).
-        add::<crate::conformance::interchange::DecVal>(&mut map);
-        map
-    })
+    let mut map = HashMap::new();
+    scalars!(firsts, map);
+    // A file's decoded values (`conf-join`, the decided post-pass).
+    add::<crate::conformance::interchange::DecVal>(&mut map);
+    map
 }
 
 impl Sig {
@@ -684,3 +763,6 @@ pub(crate) fn cone_from(g1_wobs: &Wobs, ord1: &VisOrder, m: &Summary, visible: &
 #[cfg(test)]
 #[path = "index_key_tests.rs"]
 mod index_key_tests;
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod registry_tests;

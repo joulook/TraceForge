@@ -64,6 +64,12 @@ pub(crate) fn json_string(s: &str) -> String {
 /// export's sink from every explored graph.
 pub(crate) type ThreadNames = HashMap<u32, ThreadName>;
 
+thread_local! {
+    /// Set whenever an encoding reads a thread's name (`export --stream`: a line whose encoding
+    /// depends on the run's names is rendered at the end, as the in-memory export renders all).
+    static THREAD_TOUCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What the explored graphs say about one thread's name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadName {
@@ -399,7 +405,10 @@ fn render_dbg(
             out.push_str(&enc.join(","));
             out.push(']');
         }
-        DbgVal::Thread(n) => match threads.get(n) {
+        DbgVal::Thread(n) => match {
+            THREAD_TOUCHED.with(|t| t.set(true));
+            threads.get(n)
+        } {
             Some(ThreadName::Named(name)) => {
                 out.push_str(&json_string(name));
             }
@@ -850,17 +859,25 @@ pub fn model_name(c: ConsType) -> Result<&'static str, ExportError> {
 pub(crate) fn header_line(
     h: &ExportHeader, names: &[String], roles: &[String], model: &str,
 ) -> String {
+    header_line_enumerated(h, names, roles, model, Enumeration::Complete)
+}
+
+/// [`header_line`] with the file's `enumeration`: `bounded` for `export --only-blocked`.
+pub(crate) fn header_line_enumerated(
+    h: &ExportHeader, names: &[String], roles: &[String], model: &str, enumeration: Enumeration,
+) -> String {
     let visible: Vec<String> = names.iter().map(|n| json_string(n)).collect();
     let roles: Vec<String> = roles.iter().map(|n| json_string(n)).collect();
     format!(
         "{{\"format\":1,\"minor\":1,\"tool\":\"traceforge\",\"program\":{},\
          \"size\":{},\"visible\":[{}],\
-         \"roles\":[{}],\"model\":{},\"enumeration\":\"complete\",\"encoding\":1}}",
+         \"roles\":[{}],\"model\":{},\"enumeration\":{},\"encoding\":1}}",
         json_string(&h.program),
         json_string(&h.size),
         visible.join(","),
         roles.join(","),
-        json_string(model)
+        json_string(model),
+        json_string(enumeration.name())
     )
 }
 
@@ -946,12 +963,28 @@ pub(crate) fn export_with<P>(
 where
     P: Fn() + Send + Sync + 'static,
 {
-    export_with_store(cc, program, header, path, seams, None).0
+    export_with_store(cc, program, header, path, seams, None, false, false).0
 }
 
 /// [`export_with`] that also writes a graph store (`--graphs`) when `store` is given: one graph
 /// per distinct line, from the line's first execution, written after the export succeeded. The
 /// second result is `None` without a store, else the store's report or its write error.
+///
+/// `stream` (`export --stream`): lines are written to disk as they are produced and merged
+/// in byte order at the end ([`super::line_spill`]); per distinct line two 128-bit hashes (the
+/// line's and its signature shape's, in a hash table) stay in memory, with the summaries of the
+/// lines whose encoding reads a thread's name (rendered at the end) and the chunk buffer. The file
+/// is the in-memory export's, except: two unequal summaries of one shape that render alike are
+/// not refused (as `export --threads N`); the first encoding error met is reported, which need
+/// not be the first in byte order. Not with a graph store.
+///
+/// `only_blocked` (`export --only-blocked`): a completion that is not blocked is counted
+/// (`graphs_complete`) and dropped before it is summarised, so the file holds the lines of the
+/// blocked executions only. The exploration is unchanged; such a file is a diagnostic, not a
+/// specification: its header says `enumeration: bounded` (the rest of the header is the full
+/// export's), so a join refuses it as a specification (pairing C4). The payload checks and the
+/// encoding apply to the blocked executions only, so a run whose full export is refused for a
+/// value only a completed execution holds is not refused here.
 #[allow(clippy::type_complexity)]
 pub(crate) fn export_with_store<P>(
     cc: &ConfConfig,
@@ -960,6 +993,8 @@ pub(crate) fn export_with_store<P>(
     path: &Path,
     seams: ExportSeams,
     store: Option<crate::conformance::witness_graph::GraphStoreOpts>,
+    only_blocked: bool,
+    stream: bool,
 ) -> (
     Result<ExportStats, ExportError>,
     Option<Result<crate::conformance::witness_graph::StoreReport, String>>,
@@ -971,7 +1006,7 @@ where
     let store = Rc::new(RefCell::new(
         store.map(|o| crate::conformance::witness_graph::StoreBuilder::new(o, &cc.visible)),
     ));
-    let r = export_inner(cc, program, header, path, seams, &store);
+    let r = export_inner(cc, program, header, path, seams, &store, only_blocked, stream);
     let report = match (&r, wanted) {
         (_, false) => None,
         (Err(_), true) => None,
@@ -991,6 +1026,8 @@ fn export_inner<P>(
     path: &Path,
     seams: ExportSeams,
     store: &Rc<RefCell<Option<crate::conformance::witness_graph::StoreBuilder>>>,
+    only_blocked: bool,
+    stream: bool,
 ) -> Result<(ExportStats, String, Vec<String>), ExportError>
 where
     P: Fn() + Send + Sync + 'static,
@@ -1018,9 +1055,26 @@ where
     )));
     let refusal = Rc::new(RefCell::new(None));
     let payload_refusal = Rc::new(RefCell::new(None));
+    if stream && store.borrow().is_some() {
+        return Err(ExportError::Io("--stream does not write a graph store".to_owned()));
+    }
+    // `--stream`: the spill, and the first encoding error met (reported after the run, before
+    // the payload refusals, as the in-memory export's encoding errors are).
+    let spill = Rc::new(RefCell::new(if stream {
+        Some(
+            super::line_spill::LineSpill::new(path, super::line_spill::CHUNK_BYTES)
+                .map_err(|e| ExportError::Io(format!("{}: {e}", path.display())))?,
+        )
+    } else {
+        None
+    }));
+    let stream_refusal: Rc<RefCell<Option<ExportError>>> = Rc::new(RefCell::new(None));
+    let path_text = path.display().to_string();
     let sink: CompletionSink = {
         let refusal = Rc::clone(&refusal);
         let payload_refusal = Rc::clone(&payload_refusal);
+        let spill = Rc::clone(&spill);
+        let stream_refusal = Rc::clone(&stream_refusal);
         let state = Rc::clone(&state);
         let probe = Rc::clone(&probe);
         let audit = cc.config.graph_audit.clone();
@@ -1035,14 +1089,57 @@ where
             }
             let (events, messages) = Shape::graph_counts(g);
             let blocked = g.check_blocked().is_some();
+            if only_blocked && !blocked {
+                // Counted as a completion, never summarised, indexed or stored.
+                state.borrow_mut().2 += 1;
+                let mut pr = probe.borrow_mut();
+                pr.1 += 1;
+                pr.3.add_graph_counts(events, messages);
+                super::graph_audit::record(&audit, g, &visible);
+                return SinkVerdict::Continue;
+            }
             let t = Instant::now();
             let s = CompactSummary::at_completion(g, &visible, "specification");
             if let Err(e) = check_payloads(&s.sig, g, &visible, &roles) {
                 payload_refusal.borrow_mut().get_or_insert(e);
             }
             let mut st = state.borrow_mut();
-            let new = matches!(st.0.insert(&s).1, Inserted::Stored(_));
-            record_thread_names(g, &mut st.1);
+            let new = if let Some(sp) = spill.borrow_mut().as_mut() {
+                // `--stream`: the graph's own names first, then the line; a line that reads a
+                // thread's name goes to the index and is rendered at the end.
+                record_thread_names(g, &mut st.1);
+                THREAD_TOUCHED.with(|t| t.set(false));
+                let r = line_of(&s.sig, &s.ord, &names, &|v| encode_generic(v, &st.1));
+                if THREAD_TOUCHED.with(|t| t.get()) {
+                    st.0.insert(&s);
+                } else {
+                    match r {
+                        Ok(line) => {
+                            let len = line.len();
+                            match sp.add(line.clone(), s.hash) {
+                                Ok(super::line_spill::Added::New) => probe.borrow_mut().3.add_summary_bytes(len),
+                                Ok(super::line_spill::Added::Seen) => {}
+                                Ok(super::line_spill::Added::Collision) => {
+                                    stream_refusal.borrow_mut().get_or_insert(ExportError::Collision { line });
+                                }
+                                Err(e) => {
+                                    *refusal.borrow_mut() =
+                                        Some(ExportError::Io(format!("{}: {e}", path_text)));
+                                    return SinkVerdict::Stop;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            stream_refusal.borrow_mut().get_or_insert(e);
+                        }
+                    }
+                }
+                false
+            } else {
+                let new = matches!(st.0.insert(&s).1, Inserted::Stored(_));
+                record_thread_names(g, &mut st.1);
+                new
+            };
             st.2 += 1;
             // `--graphs`: the first execution of a new line, while the limit allows. Its time is
             // the store's, kept out of the summarise phase here and out of exploration below.
@@ -1112,7 +1209,51 @@ where
     let (index, threads, graphs) = (&st.0, &st.1, st.2);
     let (summarise, complete, blocked, mut shape) = probe.borrow().clone();
     let export_started = Instant::now();
-    let text = header_line(header, &names, &roles, model);
+    let text = if only_blocked {
+        header_line_enumerated(header, &names, &roles, model, Enumeration::Bounded)
+    } else {
+        header_line(header, &names, &roles, model)
+    };
+    if let Some(sp) = spill.borrow_mut().take() {
+        // `--stream`: the first encoding error or collision met; then the deferred lines (those
+        // reading a thread's name), rendered with the run's names; the payload refusals; the merge.
+        if let Some(e) = stream_refusal.borrow_mut().take() {
+            return Err(e);
+        }
+        let mut sp = sp;
+        for (_, sig, _, ord) in index.entries() {
+            let line = line_of(sig, ord, &names, &|v| encode_generic(v, threads))?;
+            let len = line.len();
+            match sp.add(line.clone(), sig.hash128()) {
+                Ok(super::line_spill::Added::New) => shape.add_summary_bytes(len),
+                Ok(super::line_spill::Added::Seen) => {}
+                Ok(super::line_spill::Added::Collision) => return Err(ExportError::Collision { line }),
+                Err(e) => return Err(ExportError::Io(format!("{}: {e}", path.display()))),
+            }
+        }
+        if let Some(e) = payload_refusal.borrow_mut().take() {
+            return Err(e);
+        }
+        #[cfg(test)]
+        if let Some(d) = seams.export_delay {
+            std::thread::sleep(d);
+        }
+        let lines = sp.finish(path, &text).map_err(ExportError::Io)?;
+        let export_ms = export_started.elapsed().as_millis();
+        let stats = ExportStats {
+            lines,
+            orders_held: lines,
+            spec_graphs: graphs,
+            executions: run.executions,
+            explore_ms: run_wall.saturating_sub(summarise).as_millis(),
+            summarise_ms: summarise.as_millis(),
+            export_ms,
+            graphs_complete: complete,
+            graphs_blocked: blocked,
+            shape,
+        };
+        return Ok((stats, text, Vec::new()));
+    }
     let mut sorted: Vec<String> = Vec::with_capacity(index.stats().entries);
     for (_, sig, _, ord) in index.entries() {
         let line = line_of(sig, ord, &names, &|v| encode_generic(v, threads))?;
