@@ -3106,8 +3106,51 @@ impl interchange::JoinReport {
     /// `conf-join`'s stdout (J3-3): the two header lines, the verdict with its
     /// label, the uncovered count, then one `<class> <line>` per uncovered line.
     pub fn render(&self) -> String {
+        let mut out = String::new();
+        self.render_into(&mut out);
+        out
+    }
+
+    /// [`render`](Self::render) written to `w` as it is produced: the report is
+    /// never held whole, so a join with millions of uncovered lines does not build one string of
+    /// tens of GB (the reverse c1 join's `--decide` run failed allocating 108 GiB there). The
+    /// first write error is returned.
+    pub fn print_to<W: std::io::Write>(&self, w: W) -> std::io::Result<()> {
+        struct Io<W: std::io::Write> {
+            w: std::io::BufWriter<W>,
+            err: Option<std::io::Error>,
+        }
+        impl<W: std::io::Write> std::fmt::Write for Io<W> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                if self.err.is_some() {
+                    return Err(std::fmt::Error);
+                }
+                std::io::Write::write_all(&mut self.w, s.as_bytes()).map_err(|e| {
+                    self.err = Some(e);
+                    std::fmt::Error
+                })
+            }
+        }
+        let mut io = Io { w: std::io::BufWriter::new(w), err: None };
+        self.render_into(&mut io);
+        if let Some(e) = io.err {
+            // Nothing more is written after the first error: the buffer is discarded, not flushed
+            // (a dropped `BufWriter` would try once more).
+            let _ = io.w.into_parts();
+            return Err(e);
+        }
+        match std::io::Write::flush(&mut io.w) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = io.w.into_parts();
+                Err(e)
+            }
+        }
+    }
+
+    /// The body of [`render`](Self::render), into any `fmt::Write`.
+    fn render_into<O: std::fmt::Write>(&self, out: &mut O) {
         use interchange::{Enumeration, Verdict};
-        use std::fmt::Write as _;
         let verdict = match self.verdict {
             Verdict::Conforms => "conforms",
             Verdict::Violation => "violation",
@@ -3118,7 +3161,6 @@ impl interchange::JoinReport {
             Enumeration::Sampled => " (sampled)",
             Enumeration::Bounded | Enumeration::Aborted => " (partial)",
         };
-        let mut out = String::new();
         let _ = writeln!(out, "spec: {}", render_file_head(&self.spec));
         let _ = writeln!(out, "impl: {}", render_file_head(&self.imp));
         let _ = writeln!(out, "verdict: {verdict}{label}");
@@ -3162,7 +3204,6 @@ impl interchange::JoinReport {
                 let _ = writeln!(out, "  graph: {g}");
             }
         }
-        out
     }
 }
 

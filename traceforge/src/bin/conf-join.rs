@@ -266,7 +266,10 @@ fn main() -> ExitCode {
             if let Some(note) = report.merge_note() {
                 eprintln!("conf-join: {note}");
             }
-            print!("{}", report.render());
+            // Streamed, never held whole; a write error panics as `print!` did.
+            report
+                .print_to(std::io::stdout().lock())
+                .unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
             // The coverage slices, after the report, before the measurements.
             let mut code = report.exit_code();
             for c in &covers {
