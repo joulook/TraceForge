@@ -252,7 +252,11 @@ fn no_leftovers(out: &Path) {
 fn pair(side: &str, flags: &[&str], variant: &str) -> (Ex, Ex, PathBuf) {
     let d = scratch();
     let (mp, sp) = (d.join("mem.jsonl"), d.join("stream.jsonl"));
-    let mem = export_to(&mp, side, flags, variant);
+    // The sequential export streams by default; the in-memory reference is
+    // `--in-memory`.
+    let mut mf = flags.to_vec();
+    mf.push("--in-memory");
+    let mem = export_to(&mp, side, &mf, variant);
     let mut f = flags.to_vec();
     f.push("--stream");
     let st = export_to(&sp, side, &f, variant);
@@ -334,7 +338,12 @@ fn byte_identity_with_only_blocked() {
         &["--stream", "--only-blocked"],
         "mixed",
     );
-    let b = export_to(&d.join("b.jsonl"), "spec", &["--only-blocked"], "mixed");
+    let b = export_to(
+        &d.join("b.jsonl"),
+        "spec",
+        &["--only-blocked", "--in-memory"],
+        "mixed",
+    );
     assert_eq!((a.code, b.code), (0, 0));
     assert!(a.raw == b.raw);
 }
@@ -380,7 +389,7 @@ fn stream_over_an_existing_file_and_stale_chunks() {
     std::fs::create_dir_all(&chunks).unwrap();
     std::fs::write(chunks.join("000000"), "{\"stale\":1}\n").unwrap();
     let st = export_to(&out, "spec", &["--stream"], "mixed");
-    let mem = export_to(&d.join("m.jsonl"), "spec", &[], "mixed");
+    let mem = export_to(&d.join("m.jsonl"), "spec", &["--in-memory"], "mixed");
     assert_eq!((st.code, mem.code), (0, 0));
     assert!(
         st.raw == mem.raw,
@@ -454,7 +463,7 @@ fn failure_cleanup_out_is_a_directory() {
     assert_eq!(st.code, 2, "{}", st.text);
     assert!(out.is_dir());
     no_leftovers(&out);
-    let mem = export_to(&out, "spec", &[], "mixed");
+    let mem = export_to(&out, "spec", &["--in-memory"], "mixed");
     assert_eq!(mem.code, 2, "control: {}", mem.text);
     no_leftovers(&out);
 }
@@ -468,7 +477,7 @@ fn failure_cleanup_read_only_directory() {
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
     let out = ro.join("o.jsonl");
     let st = export_to(&out, "spec", &["--stream"], "mixed");
-    let mem = export_to(&out, "spec", &[], "mixed");
+    let mem = export_to(&out, "spec", &["--in-memory"], "mixed");
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(mem.code, 2, "control: {}", mem.text);
     assert_eq!(st.code, 2, "{}", st.text);
@@ -482,7 +491,7 @@ fn failure_cleanup_read_only_directory() {
 fn failure_cleanup_missing_directory() {
     let d = scratch();
     let out = d.join("nodir").join("o.jsonl");
-    let mem = export_to(&out, "spec", &[], "mixed");
+    let mem = export_to(&out, "spec", &["--in-memory"], "mixed");
     assert_eq!(mem.code, 2, "control: {}", mem.text);
     let st = export_to(&out, "spec", &["--stream"], "mixed");
     let created = d.join("nodir").exists();

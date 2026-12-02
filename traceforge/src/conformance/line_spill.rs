@@ -112,14 +112,116 @@ pub(crate) struct LineSpill {
     pub(crate) chunks_written: usize,
 }
 
+/// The entries of `dir` when every one is a regular file named as the spill names
+/// its files: a chunk (`NNNNNN`), a merge pass's output (`mPPP-NNNNNN`), or either
+/// with `.tmp`; `None` otherwise. An empty directory counts.
+fn stale_chunks(dir: &Path) -> std::io::Result<Option<Vec<std::ffi::OsString>>> {
+    fn digits(s: &str, n: usize) -> bool {
+        s.len() == n && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    let mut names = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if !e.file_type()?.is_file() {
+            return Ok(None);
+        }
+        let name = e.file_name();
+        let Some(text) = name.to_str() else { return Ok(None) };
+        let text = text.strip_suffix(".tmp").unwrap_or(text);
+        let ok = digits(text, 6)
+            || (text.len() == 11
+                && text.starts_with('m')
+                && text.as_bytes()[4] == b'-'
+                && digits(&text[1..4], 3)
+                && digits(&text[5..], 6));
+        if !ok {
+            return Ok(None);
+        }
+        names.push(name);
+    }
+    Ok(Some(names))
+}
+
+/// The identity of a directory (device and inode), to notice a replaced directory.
+#[cfg(unix)]
+fn dir_id(m: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+fn dir_id(_: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+fn not_chunks(dir: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{} exists and is not a chunk directory left by an export; remove it", dir.display()),
+    )
+}
+
+fn changed(dir: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{} changed while its stale chunks were removed; remove it",
+        dir.display()
+    ))
+}
+
+/// Removes a killed run's `dir` (an entry list from [`stale_chunks`]) by the validated
+/// names only: one `remove_file` each (never recursive; a symlink is unlinked, not
+/// followed), each after checking that `dir` is still the validated directory and the
+/// entry still a regular file; then a non-recursive `remove_dir`, which fails if anything
+/// was added meanwhile. A change met on the way refuses the export and leaves the rest in
+/// place. The checks are by name and directory identity, not file identity: a process
+/// that concurrently replaces a regular file at a validated name, or swaps `dir` for a
+/// symlink or another directory between a check and an unlink, is not detected (the
+/// user's own path, tampered with during the export; out of scope, as for the chunks
+/// themselves).
+fn remove_stale(dir: &Path, names: &[std::ffi::OsString], id: Option<(u64, u64)>) -> std::io::Result<()> {
+    for name in names {
+        let m = fs::symlink_metadata(dir)?;
+        if !m.is_dir() || dir_id(&m) != id {
+            return Err(changed(dir));
+        }
+        let p = dir.join(name);
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(f) if !f.is_file() => return Err(changed(dir)),
+            Ok(_) => {}
+        }
+        match fs::remove_file(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            r => r?,
+        }
+    }
+    let m = fs::symlink_metadata(dir)?;
+    if !m.is_dir() || dir_id(&m) != id {
+        return Err(changed(dir));
+    }
+    fs::remove_dir(dir).map_err(|_| changed(dir))
+}
+
 impl LineSpill {
     /// A spill whose chunks go to `<out>.chunks` (created empty), compressed when `out` ends in `.gz`.
+    /// An existing `<out>.chunks` (a killed run's) is removed only when it is a directory that
+    /// holds nothing but chunk files (see [`stale_chunks`]), and then entry by entry
+    /// ([`remove_stale`]); anything else is refused, since `--stream` is the sequential
+    /// export's default and the path is the user's.
     pub(crate) fn new(out: &Path, chunk_bytes: usize) -> std::io::Result<Self> {
         let gz = gz_by_name(out);
         let mut d = out.as_os_str().to_owned();
         d.push(".chunks");
         let dir = PathBuf::from(d);
-        let _ = fs::remove_dir_all(&dir);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(m) if m.is_dir() => match stale_chunks(&dir)? {
+                Some(names) => remove_stale(&dir, &names, dir_id(&m))?,
+                None => return Err(not_chunks(&dir)),
+            },
+            Ok(_) => return Err(not_chunks(&dir)),
+        }
         // Not `create_dir_all`: a missing parent of the output is an error, as for the export itself.
         fs::create_dir(&dir)?;
         Ok(LineSpill {

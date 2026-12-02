@@ -182,9 +182,14 @@ Stable subcommands:
       compressed files, TraceForge's or JMC's, can be mixed.
       --only-blocked (sequential, without --graphs): only the blocked executions' lines;
       the others are counted, not summarised; the header says `enumeration: bounded`.
-      --stream (without --graphs; also in parallel): the lines go to disk as they are produced
-      and are merged in byte order at the end; per distinct line two 128-bit hashes (the
-      line's and its shape's) stay in memory, and the summaries of lines that name threads.
+      --stream (the sequential default without --graphs; also in parallel): the lines go to
+      disk as they are produced (chunks in <out>.chunks, about the file's size at the end) and
+      are merged in byte order at the end; per distinct line two 128-bit hashes (the line's
+      and its shape's) stay in memory, and the summaries of lines that name threads.
+      --in-memory (export): hold the summary index in memory until the end instead (the
+      default with --graphs and in parallel); sequentially it also refuses two unequal
+      summaries of one shape that render alike, which neither the stream nor the parallel
+      export can see.
       --assertions-as-err (export impl, count impl, online): a failed traceforge::assert in a
       thread other than main is summarised with status `err` (the other threads run on); the
       run prints `assertions: N execution(s) had a failed assertion`, and export and count
@@ -240,6 +245,8 @@ struct Opts {
     stream: bool,
     /// P5 amendment 1 (B9): summarise a failed assertion outside main as `err`.
     assertions_as_err: bool,
+    /// `export --in-memory`: not the sequential export's default `--stream`.
+    in_memory: bool,
     distinct: bool,
     out: Option<String>,
     witness: Option<String>,
@@ -269,6 +276,7 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
         only_blocked: false,
         stream: false,
         assertions_as_err: false,
+        in_memory: false,
         distinct: false,
         out: None,
         witness: None,
@@ -325,6 +333,7 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
             "--only-blocked" => o.only_blocked = true,
             "--stream" => o.stream = true,
             "--assertions-as-err" => o.assertions_as_err = true,
+            "--in-memory" => o.in_memory = true,
             "--distinct" => o.distinct = true,
             "--audit-graphs" => {
                 o.graph_audit = Some(Default::default());
@@ -373,6 +382,9 @@ fn check_witness(cmd: &str, o: &Opts) -> Result<(), String> {
     }
     if o.stream && (cmd != "export" || o.graphs.is_some()) {
         return Err("--stream requires export and no --graphs".to_owned());
+    }
+    if o.in_memory && (cmd != "export" || o.stream) {
+        return Err("--in-memory requires export and not --stream".to_owned());
     }
     if o.no_pairing_check && cmd != "online" {
         return Err("--no-pairing-check requires online".to_owned());
@@ -861,7 +873,8 @@ fn run_named_roles(
                     interchange::ExportSeams::default(),
                     store,
                     o.only_blocked,
-                    o.stream,
+                    // Item 4: the sequential export streams unless `--in-memory` or `--graphs`.
+                    o.stream || (!o.in_memory && o.graphs.is_none()),
                 )
             };
             // A refusal before the run (`NotSet`, `Model`) prints no block.
@@ -975,7 +988,7 @@ fn run_named_roles(
             ];
             let flags = [
                 "--stop-at-first", "--dump-large-graph", "--audit-graphs", "--no-pairing-check",
-                "--only-blocked", "--stream", "--assertions-as-err",
+                "--only-blocked", "--stream", "--in-memory", "--assertions-as-err",
             ];
             if let Some(a) = foreign_option(&args[1..], &valued, &flags) {
                 return fail(format!("online does not take `{a}`"));

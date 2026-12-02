@@ -554,3 +554,182 @@ fn chunk_read_failure_truncated_chunk() {
         }
     }
 }
+
+// ------------------------------------------- stale chunk removal (item 4, round 2) --
+//
+// `stale_chunks` validates; `remove_stale` then removes only the validated names, one
+// `remove_file` each, after checking the directory's identity and each entry's kind; a change
+// refuses with "<dir> changed while its stale chunks were removed; remove it" and leaves the
+// rest. Deterministic: validate, mutate the tree, then call `remove_stale` directly.
+
+const NAMES: [&str; 4] = ["000000", "000001", "m000-000000", "000002.tmp"];
+
+/// A stale chunk directory `<root>/o.chunks` with `NAMES`, validated: (dir, names, id).
+fn validated(root: &Path) -> (PathBuf, Vec<std::ffi::OsString>, Option<(u64, u64)>) {
+    let dir = root.join("o.chunks");
+    fs::create_dir(&dir).unwrap();
+    for n in NAMES {
+        fs::write(dir.join(n), format!("{n}\n")).unwrap();
+    }
+    let m = fs::symlink_metadata(&dir).unwrap();
+    let names = stale_chunks(&dir)
+        .unwrap()
+        .expect("a stale chunk directory");
+    assert_eq!(names.len(), NAMES.len());
+    (dir, names, dir_id(&m))
+}
+
+fn refused_as_changed(r: std::io::Result<()>, dir: &Path) {
+    let e = r.expect_err("must refuse");
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "{} changed while its stale chunks were removed; remove it",
+            dir.display()
+        )
+    );
+}
+
+#[test]
+fn stale_untouched_tree_is_removed() {
+    let d = scratch();
+    let (dir, names, id) = validated(&d);
+    fs::write(d.join("neighbour"), "n\n").unwrap();
+    remove_stale(&dir, &names, id).unwrap();
+    assert!(fs::symlink_metadata(&dir).is_err(), "removed");
+    assert_eq!(fs::read_to_string(d.join("neighbour")).unwrap(), "n\n");
+}
+
+#[test]
+fn stale_file_added_after_validation_is_refused() {
+    let d = scratch();
+    let (dir, names, id) = validated(&d);
+    fs::write(dir.join("user-notes.txt"), "mine\n").unwrap();
+    refused_as_changed(remove_stale(&dir, &names, id), &dir);
+    assert!(dir.is_dir(), "the directory survives");
+    assert_eq!(
+        fs::read_to_string(dir.join("user-notes.txt")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
+fn stale_file_replaced_by_a_directory_is_refused() {
+    let d = scratch();
+    let (dir, names, id) = validated(&d);
+    let victim = dir.join("000001");
+    fs::remove_file(&victim).unwrap();
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("inner"), "keep\n").unwrap();
+    refused_as_changed(remove_stale(&dir, &names, id), &dir);
+    assert_eq!(
+        fs::read_to_string(victim.join("inner")).unwrap(),
+        "keep\n",
+        "contents survive"
+    );
+}
+
+#[test]
+fn stale_file_replaced_by_a_symlink_keeps_the_target() {
+    let d = scratch();
+    let (dir, names, id) = validated(&d);
+    let target = d.join("outside.txt");
+    fs::write(&target, "outside\n").unwrap();
+    let victim = dir.join("000000");
+    fs::remove_file(&victim).unwrap();
+    std::os::unix::fs::symlink(&target, &victim).unwrap();
+    let r = remove_stale(&dir, &names, id);
+    // Either refused (not a regular file) or the link unlinked: the target must survive.
+    println!("symlink entry: {r:?}");
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "outside\n",
+        "the target survives"
+    );
+    refused_as_changed(r, &dir);
+}
+
+#[test]
+fn stale_dir_renamed_and_replaced_is_refused() {
+    let d = scratch();
+    let (dir, names, id) = validated(&d);
+    fs::rename(&dir, d.join("moved")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    for n in NAMES {
+        fs::write(dir.join(n), "new dir\n").unwrap();
+    }
+    refused_as_changed(remove_stale(&dir, &names, id), &dir);
+    for n in NAMES {
+        assert_eq!(
+            fs::read_to_string(dir.join(n)).unwrap(),
+            "new dir\n",
+            "the new directory untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("moved").join(n)).unwrap(),
+            format!("{n}\n"),
+            "the moved one too"
+        );
+    }
+}
+
+#[test]
+fn stale_dir_replaced_by_a_symlink_is_refused_before_any_unlink() {
+    let d = scratch();
+    let (dir, names, id) = validated(&d);
+    // The target holds the same names: an unlink through the link would show there.
+    let target = d.join("target");
+    fs::create_dir(&target).unwrap();
+    for n in NAMES {
+        fs::write(target.join(n), "target\n").unwrap();
+    }
+    fs::rename(&dir, d.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&target, &dir).unwrap();
+    refused_as_changed(remove_stale(&dir, &names, id), &dir);
+    for n in NAMES {
+        assert_eq!(
+            fs::read_to_string(target.join(n)).unwrap(),
+            "target\n",
+            "the target untouched"
+        );
+    }
+    assert!(
+        fs::symlink_metadata(&dir).unwrap().file_type().is_symlink(),
+        "the link stays"
+    );
+}
+
+#[test]
+fn stale_file_deleted_meanwhile_is_fine() {
+    let d = scratch();
+    let (dir, names, id) = validated(&d);
+    fs::remove_file(dir.join("000001")).unwrap();
+    fs::remove_file(dir.join("000002.tmp")).unwrap();
+    remove_stale(&dir, &names, id).unwrap();
+    assert!(fs::symlink_metadata(&dir).is_err());
+}
+
+/// The same identity checks as the export sees them: `LineSpill::new` over a stale directory
+/// whose validated file became a directory is refused (here before any change: `stale_chunks`
+/// itself refuses a non-file entry), and the contents survive.
+#[test]
+fn stale_new_refuses_a_subdirectory_and_keeps_it() {
+    let d = scratch();
+    let out = d.join("o");
+    let dir = chunks_of(&out);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("000000"), "x\n").unwrap();
+    fs::create_dir(dir.join("000001")).unwrap();
+    fs::write(dir.join("000001").join("inner"), "keep\n").unwrap();
+    let e = LineSpill::new(&out, 1).err().expect("refused");
+    assert!(
+        e.to_string()
+            .contains("is not a chunk directory left by an export"),
+        "{e}"
+    );
+    assert_eq!(fs::read_to_string(dir.join("000000")).unwrap(), "x\n");
+    assert_eq!(
+        fs::read_to_string(dir.join("000001").join("inner")).unwrap(),
+        "keep\n"
+    );
+}
