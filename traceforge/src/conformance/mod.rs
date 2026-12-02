@@ -279,6 +279,7 @@ pub(crate) mod summary_io;
 pub(crate) mod interchange;
 pub(crate) mod pairing;
 pub(crate) mod shape;
+pub mod slice;
 pub(crate) mod morphism;
 pub(crate) mod obs;
 /// The online check, in two exploration modes.
@@ -398,7 +399,9 @@ pub use shape::{declare, Shape, ShapeFn, SummaryShape};
 /// `#[derive(SummaryShape)]`: see [`SummaryShape`].
 pub use traceforge_macros::SummaryShape;
 pub use witness_join::{check_witness_dir, write_join_witnesses, WitnessJoinOpts};
-pub use interchange::{conf_join_decide, conf_join_merge_decide, conf_join_pre, PreRead};
+pub use interchange::{
+    conf_join_cover, conf_join_decide, conf_join_merge_decide, conf_join_pre, CoverReport, PreRead,
+};
 
 use std::sync::Arc;
 

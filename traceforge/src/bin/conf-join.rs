@@ -15,6 +15,12 @@
 //! `--check-pairing` runs only that check and prints its result on stdout.
 //! Either file may be gzip-compressed: it is detected by its first two bytes and
 //! read decompressed (`N2`); a truncated or corrupt stream is refused (exit 2).
+//! `--cover NAME=PRED` (repeatable): after the report, the
+//! reverse join of the specification's lines in that slice against the implementation, one line
+//! `cover NAME: slice=N covered=C uncovered=U reached=yes|no` each, before the measurement block;
+//! `--require NAME` makes `reached=no` exit 1. The cover join always reads both files as sorted
+//! streams (as `--merge`), whatever the main join's mode. The slice language:
+//! `traceforge::conformance::slice`.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -26,6 +32,7 @@ conf-join: join two summary files and report the implementation's uncovered line
 usage: conf-join [--merge] [--decide [--decide-budget N]] [--no-pairing-check]
                  [--witness-dir D [--impl-graphs P] [--spec-graphs Q] [--witness-limit N|all]
                   [--witness-nearest N]]
+                 [--cover NAME=PRED]... [--require NAME]...
                  spec.jsonl impl.jsonl
        conf-join --check-pairing [--merge] [--decide] spec.jsonl impl.jsonl
 
@@ -39,6 +46,16 @@ usage: conf-join [--merge] [--decide [--decide-budget N]] [--no-pairing-check]
   --witness-limit N|all at most N graphs (default 20)
   --witness-nearest N   at most N nearest specification graphs per line (default 3);
                         only with --decide, for the lines it finds no match for
+  --cover NAME=PRED     after the report, join the specification's lines in slice PRED
+                        against the implementation (the reverse direction) and print
+                        `cover NAME: slice=N covered=C uncovered=U reached=yes|no`;
+                        repeatable; it reads both files as sorted streams (as --merge),
+                        whatever the main join's mode. PRED: CLAUSE [&& CLAUSE]..., a CLAUSE `ROLE: has P`,
+                        `ROLE: no P`, `ROLE: P then P`, `ROLE: P then no P` or
+                        `ROLE: P step P` (sends after the first P up to the next receive);
+                        P `s TAG` or `r TAG`, or with fields `TAG(F, ..)`, F `_`, an
+                        integer, \"string\", true, false, null, `NAME` or `NAME(F, ..)`
+  --require NAME        exit 1 when the slice NAME is not reached (a declared --cover)
   --no-pairing-check    skip the pairing check that runs before every join
   --check-pairing       run only the pairing check and print one line per failed or
                         warned check, with its contract row (C2, C3, C4, C6, C10, C13,
@@ -81,6 +98,36 @@ fn main() -> ExitCode {
             }
         }
         decide = true;
+    }
+    // `--cover NAME=PRED` and `--require NAME`, each repeatable.
+    let mut covers: Vec<traceforge::conformance::slice::Slice> = Vec::new();
+    let mut required: Vec<String> = Vec::new();
+    while let Some(i) = args.iter().position(|a| a == "--cover" || a == "--require") {
+        let flag = args.remove(i);
+        if i >= args.len() {
+            eprintln!("conf-join: {flag} takes a value");
+            return ExitCode::from(2);
+        }
+        let v = args.remove(i);
+        if flag == "--cover" {
+            match traceforge::conformance::slice::Slice::parse(&v) {
+                Ok(sl) if covers.iter().any(|c| c.name == sl.name) => {
+                    eprintln!("conf-join: --cover: the slice `{}` is named twice", sl.name);
+                    return ExitCode::from(2);
+                }
+                Ok(sl) => covers.push(sl),
+                Err(e) => {
+                    eprintln!("conf-join: --cover: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            required.push(v);
+        }
+    }
+    if let Some(r) = required.iter().find(|r| !covers.iter().any(|c| &c.name == *r)) {
+        eprintln!("conf-join: --require {r}: no --cover names it");
+        return ExitCode::from(2);
     }
     // `--witness-dir D` and its options (each takes one value).
     let mut take = |flag: &str| -> Result<Option<String>, String> {
@@ -137,7 +184,7 @@ fn main() -> ExitCode {
     let (spec, imp) = (Path::new(spec), Path::new(imp));
     let pairing_opts = traceforge::conformance::PairingOpts { merge, decide };
     if check_only {
-        if no_check || budget_given || witness.is_some() {
+        if no_check || budget_given || witness.is_some() || !covers.is_empty() {
             eprintln!("conf-join: --check-pairing takes only --merge and --decide");
             return ExitCode::from(2);
         }
@@ -220,8 +267,32 @@ fn main() -> ExitCode {
                 eprintln!("conf-join: {note}");
             }
             print!("{}", report.render());
+            // The coverage slices, after the report, before the measurements.
+            let mut code = report.exit_code();
+            for c in &covers {
+                match traceforge::conformance::conf_join_cover(spec, imp, c) {
+                    Ok(r) => {
+                        println!(
+                            "cover {}: slice={} covered={} uncovered={} reached={}",
+                            r.name,
+                            r.slice,
+                            r.covered(),
+                            r.uncovered,
+                            if r.reached() { "yes" } else { "no" }
+                        );
+                        if !r.reached() && required.contains(&r.name) && code == 0 {
+                            code = 1;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("conf-join: refused: --cover {}: {e}", c.name);
+                        print!("{}", report.measurements(started.elapsed().as_millis()));
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             print!("{}", report.measurements(started.elapsed().as_millis()));
-            ExitCode::from(report.exit_code())
+            ExitCode::from(code)
         }
         Err(e) => {
             eprintln!("conf-join: refused: {e}");

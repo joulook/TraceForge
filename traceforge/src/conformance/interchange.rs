@@ -2599,10 +2599,15 @@ struct SortedReader {
     /// The number of the last line handed out (the header is line 1).
     number: usize,
     last_key: Option<String>,
+    /// The number of the line `last_key` came from (with a `filter`, not always `number - 1`).
+    last_number: usize,
     /// Lines handed out so far (the file's summary count at EOF).
     count: usize,
     /// C19: set on the specification side; a line with status `err` is refused.
     refuse_err: bool,
+    /// Only the lines in this slice are handed out (the others are skipped
+    /// unchecked); `None`: every line.
+    filter: Option<crate::conformance::slice::Slice>,
 }
 
 impl SortedReader {
@@ -2630,8 +2635,10 @@ impl SortedReader {
                 lines,
                 number: 1,
                 last_key: None,
+                last_number: 0,
                 count: 0,
                 refuse_err: false,
+                filter: None,
             },
         ))
     }
@@ -2643,11 +2650,17 @@ impl SortedReader {
     /// The next line: its number, its normal form, its summary and its `n`;
     /// `None` at EOF.
     fn next(&mut self) -> Result<Option<ReadLine>, JoinError> {
-        let Some(l) = self.lines.next() else {
-            return Ok(None);
+        let l = loop {
+            let Some(l) = self.lines.next() else {
+                return Ok(None);
+            };
+            self.number += 1;
+            let l = l.map_err(|e| self.at(e.to_string()))?;
+            match &self.filter {
+                Some(f) if !f.matches_line(&l).map_err(|e| self.at(e))? => continue,
+                _ => break l,
+            }
         };
-        self.number += 1;
-        let l = l.map_err(|e| self.at(e.to_string()))?;
         let (key, summary, n) = parse_line_n(&l, &self.names).map_err(|e| self.at(e))?;
         if self.refuse_err && has_err(&summary, &self.names) {
             return Err(JoinError(format!("{}: {}", self.path.display(), c19_text(self.number))));
@@ -2659,20 +2672,21 @@ impl SortedReader {
                         "{}: line {} repeats line {}",
                         self.path.display(),
                         self.number,
-                        self.number - 1
+                        self.last_number
                     )));
                 }
                 std::cmp::Ordering::Less => {
                     return Err(self.at(format!(
                         "the file is not sorted: the line precedes line {} in byte order \
                          (re-export it, or join without --merge)",
-                        self.number - 1
+                        self.last_number
                     )));
                 }
                 std::cmp::Ordering::Greater => {}
             }
         }
         self.last_key = Some(key.clone());
+        self.last_number = self.number;
         self.count += 1;
         Ok(Some((self.number, key, summary, n)))
     }
@@ -2729,10 +2743,59 @@ pub fn conf_join_merge_decide(
     conf_join_merge_inner(spec, imp, Some(budget))
 }
 
+/// How much of a coverage slice the implementation reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverReport {
+    /// The slice's name.
+    pub name: String,
+    /// The specification lines in the slice (distinct words: the file's lines are distinct).
+    pub slice: usize,
+    /// The slice's lines the implementation's file does not contain.
+    pub uncovered: usize,
+}
+
+impl CoverReport {
+    /// The slice's lines the implementation contains.
+    pub fn covered(&self) -> usize {
+        self.slice - self.uncovered
+    }
+
+    /// Whether the implementation contains at least one line of the slice.
+    pub fn reached(&self) -> bool {
+        self.covered() > 0
+    }
+}
+
+/// The reverse merge join (`slice` of `spec` ⊆ `imp`): the specification's lines
+/// in the slice, each probed against the implementation's lines as [`conf_join_merge`] probes the
+/// implementation's against the specification's. Both files are read as sorted streams; the
+/// implementation's file is the indexed side here, so it must be `complete`, and its lines with
+/// status `err` are not refused (the C19 refusal is the specification's).
+pub fn conf_join_cover(
+    spec: &Path,
+    imp: &Path,
+    slice: &crate::conformance::slice::Slice,
+) -> Result<CoverReport, JoinError> {
+    let r = conf_join_merge_inner_with(imp, spec, None, false, Some(slice.clone()))?;
+    Ok(CoverReport { name: slice.name.clone(), slice: r.impl_lines, uncovered: r.uncovered.len() })
+}
+
 fn conf_join_merge_inner(
     spec: &Path,
     imp: &Path,
     decide: Option<u64>,
+) -> Result<JoinReport, JoinError> {
+    conf_join_merge_inner_with(spec, imp, decide, true, None)
+}
+
+/// [`conf_join_merge_inner`]; `refuse_err`: C19 on the `spec` side; `filter`: only the `imp`
+/// side's lines in the slice are joined.
+fn conf_join_merge_inner_with(
+    spec: &Path,
+    imp: &Path,
+    decide: Option<u64>,
+    refuse_err: bool,
+    filter: Option<crate::conformance::slice::Slice>,
 ) -> Result<JoinReport, JoinError> {
     use std::time::{Duration, Instant};
     let keep = decide.is_some();
@@ -2741,8 +2804,9 @@ fn conf_join_merge_inner(
     let join_started = Instant::now();
     let (shead, mut sr) = SortedReader::open(spec)?;
     // C19: the specification side refuses a line with status `err`.
-    sr.refuse_err = true;
+    sr.refuse_err = refuse_err;
     let (ihead, mut ir) = SortedReader::open(imp)?;
+    ir.filter = filter;
     if shead.enumeration != Enumeration::Complete {
         return Err(JoinError(format!(
             "{}: the specification is `{}`, not `complete`",
