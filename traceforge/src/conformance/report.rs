@@ -3094,6 +3094,15 @@ fn render_file_head(h: &interchange::FileHead) -> String {
 }
 
 impl interchange::JoinReport {
+    /// `conf-join --merge`'s stderr line (P5 amendment 1, Part B): the merge join's signature
+    /// groups and its largest group, which have no measurement key (`impl_lines` is
+    /// `impl_summaries`). `None` for the in-memory join.
+    pub fn merge_note(&self) -> Option<String> {
+        self.merge.as_ref().map(|m| {
+            format!("merge: spec_groups={} max_group_lines={}", m.spec_groups, m.max_group_lines)
+        })
+    }
+
     /// `conf-join`'s stdout (J3-3): the two header lines, the verdict with its
     /// label, the uncovered count, then one `<class> <line>` per uncovered line.
     pub fn render(&self) -> String {
@@ -3113,13 +3122,7 @@ impl interchange::JoinReport {
         let _ = writeln!(out, "spec: {}", render_file_head(&self.spec));
         let _ = writeln!(out, "impl: {}", render_file_head(&self.imp));
         let _ = writeln!(out, "verdict: {verdict}{label}");
-        if let Some(m) = &self.merge {
-            let _ = writeln!(
-                out,
-                "merge: spec_groups={} impl_lines={} max_group_lines={}",
-                m.spec_groups, self.impl_lines, m.max_group_lines
-            );
-        }
+        // P5 amendment 1, Part B: the `--merge` statistics are not stdout (`merge_note`).
         let _ = writeln!(out, "uncovered: {}", self.uncovered.len());
         // DECIDE: the counters, then under each uncovered line its
         // classification and, for a violation, the witness.

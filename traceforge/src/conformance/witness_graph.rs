@@ -244,6 +244,16 @@ pub(crate) fn threads_json(g: &ExecutionGraph, visible: &[String]) -> Result<Str
             }
         }
     }
+    // §8.2: a `TJOIN` names a thread ending in `END` or `ERROR`. A joined thread whose last written
+    // line is a message-less block (`BLK`: a plain `traceforge::assert` summarised under
+    // `--assertions-as-err`) would make a graph the reader refuses (G4): the store refuses it.
+    let ends_blk: HashSet<crate::ThreadId> = tids
+        .iter()
+        .copied()
+        .filter(|&tid| {
+            matches!(event_lines(g, tid).last(), Some(EventLine::Label(_, LabelEnum::Block(b))) if b.msg().is_none())
+        })
+        .collect();
     let mut out = String::from("[");
     for (t, &tid) in tids.iter().enumerate() {
         if t > 0 {
@@ -268,12 +278,28 @@ pub(crate) fn threads_json(g: &ExecutionGraph, visible: &[String]) -> Result<Str
             let ev = match label {
                 LabelEnum::Begin(_) => "{\"e\":\"BEGIN\"}".to_owned(),
                 LabelEnum::End(_) => "{\"e\":\"END\"}".to_owned(),
-                LabelEnum::Block(_) => "{\"e\":\"BLK\"}".to_owned(),
+                // P5 amendment 1, addendum 1: as the text witness, `ERROR` for a failed
+                // `assert_msg`, `BLK` for every other block.
+                LabelEnum::Block(b) => match b.msg() {
+                    Some(m) => {
+                        if m.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+                            return refused("an assertion message contains a control character or line separator");
+                        }
+                        format!("{{\"e\":\"ERROR\",\"msg\":{}}}", json_string(m))
+                    }
+                    None => "{\"e\":\"BLK\"}".to_owned(),
+                },
                 LabelEnum::TCreate(c) => {
                     let child = index.get(&c.cid()).ok_or("a created thread is unknown")?;
                     format!("{{\"e\":\"TCREATE\",\"child\":{child}}}")
                 }
                 LabelEnum::TJoin(j) => {
+                    if ends_blk.contains(&j.cid()) {
+                        return refused(
+                            "a joined thread ends in BLK (a failed assertion without a message; \
+                             traceforge::assert_msg gives it its ERROR)",
+                        );
+                    }
                     let child = index.get(&j.cid()).ok_or("a joined thread is unknown")?;
                     format!("{{\"e\":\"TJOIN\",\"child\":{child}}}")
                 }

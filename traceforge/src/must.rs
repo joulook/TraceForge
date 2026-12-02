@@ -41,6 +41,8 @@ use std::io::Write;
 
 const EXECS: &str = "execs";
 const BLOCKED: &str = "blocked";
+/// B9: executions whose failed assertions are all outside main (under `--assertions-as-err`).
+const ASSERTS: &str = "assert_execs";
 const EXECS_EST: &str = "execs_est";
 
 macro_rules! cast {
@@ -1329,6 +1331,22 @@ impl Must {
         self.add_to_graph(LabelEnum::Begin(blab));
     }
 
+    /// P5 amendment 1 (B9): under `--assertions-as-err`, whether `t` stopped at a summarised failed
+    /// assertion (its last label is `Block(Assert)`; the thread is suspended there for good), and
+    /// the assertion's message. A join of such a thread returns (`thread::JoinHandle::join` gives
+    /// `Err`), as main's await of a stopped process does in JMC.
+    fn stopped_at_assertion(&self, t: ThreadId) -> Option<Option<String>> {
+        if !self.config.assertions_as_err {
+            return None;
+        }
+        match self.current.graph.thread_last(t) {
+            Some(LabelEnum::Block(b)) if matches!(b.btype(), BlockType::Assert) => {
+                Some(b.msg().map(str::to_owned))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn handle_tjoin(&mut self, tjlab: TJoin) -> Option<Val> {
         if self.is_replay(tjlab.pos()) {
             info!("| Replay Mode for {}", tjlab);
@@ -1336,6 +1354,9 @@ impl Must {
             let lab = LabelEnum::TJoin(tjlab.clone());
             self.current.graph.validate_replay_event(&lab);
             self.process_event(lab);
+            if let Some(msg) = self.stopped_at_assertion(tjlab.cid()) {
+                return Some(Val::new(crate::thread::AssertionStopped(msg)));
+            }
             return Some(
                 cast!(
                     self.current.graph.thread_last(tjlab.cid()).unwrap(),
@@ -1355,6 +1376,9 @@ impl Must {
                     .result()
                     .clone(),
             )
+        } else if let Some(msg) = self.stopped_at_assertion(tjlab.cid()) {
+            self.add_to_graph(LabelEnum::TJoin(tjlab));
+            Some(Val::new(crate::thread::AssertionStopped(msg)))
         } else {
             self.add_to_graph(LabelEnum::Block(Block::new(
                 tjlab.pos(),
@@ -1877,7 +1901,11 @@ impl Must {
     fn is_waiting_on_finished(&self, t: ThreadId) -> bool {
         if let LabelEnum::Block(blab) = self.current.graph.thread_last(t).unwrap() {
             match blab.btype() {
-                BlockType::Join(jlab) => self.current.graph.finished_threads.contains(jlab),
+                // B9: a thread stopped at a summarised assertion releases its joiners too.
+                BlockType::Join(jlab) => {
+                    self.current.graph.finished_threads.contains(jlab)
+                        || self.stopped_at_assertion(*jlab).is_some()
+                }
                 // `ConfPrune` answers `false`, which is required rather than
                 // merely acceptable: a `true` here would let `unblock_ready`
                 // `remove_last` the `Block(ConfPrune)` and put the thread back
@@ -2049,7 +2077,7 @@ impl Must {
     /// Runs under the `borrow_mut` `traceforge::assert` already holds, and
     /// takes no second borrow: re-entering through `Must::current()` or the
     /// `Rc<RefCell<Must>>` here would panic, not degrade.
-    pub(crate) fn conf_assert_failure(&mut self, fallback_name: String, pos: Event) {
+    pub(crate) fn conf_assert_failure(&mut self, fallback_name: String, pos: Event, msg: Option<String>) {
         // **Visibility is resolved first, above the latch test** (gate-4
         // round 2, M1). The previous order returned early with
         // `fallback_name` — `lib.rs`'s *runtime task name* — which is a
@@ -2091,7 +2119,7 @@ impl Must {
             return;
         }
 
-        self.handle_block(Block::new(pos, BlockType::Assert));
+        self.handle_block(Block::assert(pos, msg));
 
         let Some(name) = visible else {
             if let Some(conf) = self.conf.as_mut() {
@@ -2310,6 +2338,16 @@ impl Must {
             debug!("[DEBUG] All events were replayed.");
         }
         let elapsed = Instant::now() - self.started_at;
+        // B9 (`count --assertions-as-err`): an execution whose failed assertions are all outside
+        // main. Scanned only under the option, on every consistent ending (cheap and exact,
+        // whether the stopped thread's `Block(Assert)` ends the execution as blocked or not); and
+        // `check_blocked` names only the first block it meets.
+        if self.config.assertions_as_err && self.is_consistent() {
+            let (other, in_main) = crate::conformance::interchange::assert_threads(&self.current.graph);
+            if other && !in_main {
+                self.telemetry.counter(ASSERTS.to_owned());
+            }
+        }
         if maybe_block.is_some() {
             if self.is_consistent() {
                 self.telemetry.counter(BLOCKED.to_owned()); // increment BLOCKED
@@ -3518,6 +3556,7 @@ impl Must {
             threshold: self.threshold_stop(),
             execs: self.telemetry.read_counter(EXECS.into()).unwrap_or(0) as usize,
             block: self.telemetry.read_counter(BLOCKED.into()).unwrap_or(0) as usize,
+            assertions: self.telemetry.read_counter(ASSERTS.into()).unwrap_or(0) as usize,
             coverage: self.telemetry.coverage.export_aggregate().into(),
             max_graph_events: self.max_graph_events,
         }

@@ -63,6 +63,8 @@ struct Acc {
     complete: usize,
     blocked: usize,
     errors: usize,
+    /// B9 (`--assertions-as-err`): completions summarised with a failed assertion outside main.
+    assertions: usize,
     summarise: Duration,
     lookup: Duration,
     shape: Shape,
@@ -83,6 +85,7 @@ impl Acc {
         self.complete += o.complete;
         self.blocked += o.blocked;
         self.errors += o.errors;
+        self.assertions += o.assertions;
         self.summarise += o.summarise;
         self.lookup += o.lookup;
         self.shape.merge(&o.shape);
@@ -207,6 +210,7 @@ fn step(
     flush_entries: usize,
     seams: &OnlinePSeams,
     audit: &super::graph_audit::OptionalAudit,
+    assertions_as_err: bool,
 ) -> SinkVerdict {
     let _ = seams;
     let fail = |msg: String| {
@@ -236,7 +240,16 @@ fn step(
             }
         }
         w.acc.iterations += 1;
-        if let Some(msg) = failed_assertion(g) {
+        if assertions_as_err {
+            // B9: as the sequential check (online.rs `step_of`): the whole graph is scanned.
+            let (other, in_main) = super::interchange::assert_threads(g);
+            if in_main {
+                return fail(
+                    failed_assertion(g).unwrap_or_else(|| "assertion failure on thread `main`".to_owned()),
+                );
+            }
+            w.acc.assertions += usize::from(other);
+        } else if let Some(msg) = failed_assertion(g) {
             return fail(msg);
         }
         let t = Instant::now();
@@ -373,6 +386,8 @@ pub(crate) fn online_partitioned_roles(
         .map_err(|e| OnlineError::Spec(e.to_string()))?;
     let index_started = Instant::now();
     let file = read_file(spec_path).map_err(|e| OnlineError::Spec(e.0))?;
+    // C19 (P5 amendment 1): a specification line with status `err` is refused at load.
+    crate::conformance::interchange::refuse_spec_err(&file, spec_path).map_err(|e| OnlineError::Spec(e.0))?;
     if file.head.enumeration != Enumeration::Complete {
         return Err(OnlineError::NotComplete {
             path: spec_path.display().to_string(),
@@ -418,6 +433,8 @@ pub(crate) fn online_partitioned_roles(
     let flush_entries = seams.flush_entries.unwrap_or(FLUSH_ENTRIES);
 
     let mut run_config = config.clone();
+    // B9: read before `run_config` moves into the run.
+    let assertions_as_err = config.assertions_as_err;
     run_config.max_iterations = None;
     run_config.partitioned_parallelization = true;
     run_config.partitioned_num_threads = Some(threads);
@@ -471,8 +488,9 @@ pub(crate) fn online_partitioned_roles(
             let shared = Arc::clone(&shared);
             let seams = seams.clone();
             let audit = config.graph_audit.clone();
+            let assertions_as_err = config.assertions_as_err;
             ctx.set_sink(Box::new(move |g, _state| {
-                step(g, &visible, &names, &roles, &shared, started, flush_entries, &seams, &audit)
+                step(g, &visible, &names, &roles, &shared, started, flush_entries, &seams, &audit, assertions_as_err)
             }));
             must.enable_conformance_partitioned(ctx);
         })
@@ -548,7 +566,7 @@ pub(crate) fn online_partitioned_roles(
         Ok(None) => {
             if let Some(msg) = failure {
                 (End::Failed, Some(msg))
-            } else if acc.errors > 0 {
+            } else if acc.errors > 0 && !assertions_as_err {
                 (
                     End::Failed,
                     Some(format!(
@@ -594,6 +612,7 @@ pub(crate) fn online_partitioned_roles(
         impl_lines: merged.lines.len(),
         shape: acc.shape,
         parallel: true,
+        assertions: acc.assertions,
     };
     if let (Some(out), Some(model)) = (out.filter(|_| !report.refused), model) {
         let enumeration = match report.end {

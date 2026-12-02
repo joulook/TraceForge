@@ -192,6 +192,8 @@ pub(crate) struct OnlineReport {
     pub(crate) shape: Shape,
     /// `PAR-ONLINE`: the partitioned path, whose `first_miss_iteration` is empty.
     pub(crate) parallel: bool,
+    /// B9 (`--assertions-as-err`): completions summarised with a failed assertion outside main.
+    pub(crate) assertions: usize,
 }
 
 impl OnlineReport {
@@ -271,6 +273,8 @@ struct State {
     complete: usize,
     blocked: usize,
     shape: Shape,
+    /// B9 (`--assertions-as-err`): completions summarised with a failed assertion outside main.
+    assertions: usize,
 }
 
 /// `B`: what one completion measured, computed without the lock (step (2)) and
@@ -285,6 +289,8 @@ struct Probe {
     summary: Option<(u128, u128, u128, u128)>,
     summarise: Duration,
     lookup: Duration,
+    /// B9: a failed assertion outside main, summarised under `--assertions-as-err`.
+    assertion: bool,
 }
 
 /// One completion's result, computed without the lock, with the line's copy
@@ -333,6 +339,7 @@ impl State {
         }
         self.summarise += probe.summarise;
         self.lookup += probe.lookup;
+        self.assertions += usize::from(probe.assertion);
         match step {
             Step::Failed(msg) => {
                 self.failure = Some(msg);
@@ -394,6 +401,7 @@ fn step_of(
     keep_lines: bool,
     started: Instant,
     seams: &Seams,
+    assertions_as_err: bool,
 ) -> (Step, Probe) {
     let (events, messages) = Shape::graph_counts(g);
     let mut probe = Probe {
@@ -404,8 +412,20 @@ fn step_of(
         summary: None,
         summarise: Duration::ZERO,
         lookup: Duration::ZERO,
+        assertion: false,
     };
-    if let Some(msg) = failed_assertion(g) {
+    if assertions_as_err {
+        // B9: under `--assertions-as-err` the whole graph is scanned (`assert_threads`, every
+        // index: a later label cannot hide an assertion, and the engine-error fallback is off). A
+        // failed assertion outside main is summarised (status `err`) and counted; in main it fails
+        // the run as before.
+        let (other, in_main) = super::interchange::assert_threads(g);
+        if in_main {
+            let msg = failed_assertion(g).unwrap_or_else(|| "assertion failure on thread `main`".to_owned());
+            return (Step::Failed(msg), probe);
+        }
+        probe.assertion = other;
+    } else if let Some(msg) = failed_assertion(g) {
         return (Step::Failed(msg), probe);
     }
     let t = Instant::now();
@@ -568,6 +588,8 @@ pub(crate) fn online(
     // `B` (MEAS-1 K4): `index_ms` is the file read and the inserts.
     let index_started = Instant::now();
     let file = read_file(spec_path).map_err(|e| OnlineError::Spec(e.0))?;
+    // C19 (P5 amendment 1): a specification line with status `err` is refused at load.
+    crate::conformance::interchange::refuse_spec_err(&file, spec_path).map_err(|e| OnlineError::Spec(e.0))?;
     if file.head.enumeration != Enumeration::Complete {
         return Err(OnlineError::NotComplete {
             path: spec_path.display().to_string(),
@@ -616,6 +638,7 @@ pub(crate) fn online(
     }));
     let mut run_config = config.clone();
     run_config.max_iterations = opts.budget;
+    let assertions_as_err = config.assertions_as_err;
     let mode = opts.mode;
     let keep_lines = true;
     #[cfg(test)]
@@ -666,6 +689,7 @@ pub(crate) fn online(
                         keep_lines,
                         started,
                         &seams,
+                        assertions_as_err,
                     );
                     if let (Some(writer), Step::Miss { first, .. }) =
                         (witness.as_ref(), &step.0)
@@ -733,7 +757,7 @@ pub(crate) fn online(
                 (End::Failed, Some(msg))
             } else if let SearchEnd::Threshold(reason) = search_end {
                 (End::Threshold(reason), None)
-            } else if errors > 0 {
+            } else if errors > 0 && !assertions_as_err {
                 (
                     End::Failed,
                     Some(format!(
@@ -785,6 +809,7 @@ pub(crate) fn online(
         enumerate_ms: enumerate_wall.as_millis(),
         graphs_complete: st.complete,
         graphs_blocked: st.blocked,
+        assertions: st.assertions,
         impl_lines: st.lines.as_ref().map_or(0, HashSet::len),
         shape: st.shape.clone(),
         parallel: false,

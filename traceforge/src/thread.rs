@@ -139,6 +139,21 @@ impl ThreadId {
         self.opaque_id
     }
 }
+/// P5 amendment 1 (B9): the value a join of a thread stopped at a summarised failed assertion
+/// receives (`--assertions-as-err`); `JoinHandle::join` turns it into `Err`. The message is the
+/// assertion's (`traceforge::assert_msg`), if any.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct AssertionStopped(pub(crate) Option<String>);
+
+impl std::fmt::Display for AssertionStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(m) => write!(f, "assertion failed: {m}"),
+            None => write!(f, "assertion failed"),
+        }
+    }
+}
+
 /// Returns the main thread ID.
 pub fn main_thread_id() -> ThreadId {
     ThreadId { opaque_id: 0 }
@@ -310,6 +325,11 @@ impl<T: 'static> JoinHandle<T> {
 
             ExecutionState::with(|s| s.prev_pos());
         };
+        // P5 amendment 1 (B9): the joined thread stopped at a summarised failed assertion
+        // (`--assertions-as-err`); like a panicked thread, its join is an `Err`.
+        if let Some(stopped) = ret.as_any_ref().downcast_ref::<AssertionStopped>() {
+            return Err(Box::new(stopped.to_string()));
+        }
         let actual_type = &ret.type_name;
         Ok(*(ret.as_any().downcast().unwrap_or_else(|_| {
             panic!(

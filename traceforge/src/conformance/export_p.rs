@@ -70,6 +70,9 @@ struct Acc {
     complete: usize,
     blocked: usize,
     errors: usize,
+    /// B9: executions with a failed assertion outside main only, and with one in main.
+    assertions: usize,
+    main_asserts: usize,
     summarise: Duration,
     /// Graph and summary counters over successful summarised executions.
     shape: Shape,
@@ -84,6 +87,8 @@ impl Acc {
         self.complete += o.complete;
         self.blocked += o.blocked;
         self.errors += o.errors;
+        self.assertions += o.assertions;
+        self.main_asserts += o.main_asserts;
         self.summarise += o.summarise;
         self.shape.merge(&o.shape);
         self.max_worker_lines = self.max_worker_lines.max(o.max_worker_lines);
@@ -441,6 +446,10 @@ where
                     }
                     w.acc.summarise += t.elapsed();
                     w.acc.graphs += 1;
+                    // B9: as the sequential export counts them (`assert_threads`).
+                    let (other, in_main) = super::interchange::assert_threads(g);
+                    w.acc.assertions += usize::from(other && !in_main);
+                    w.acc.main_asserts += usize::from(in_main);
                     if blocked {
                         w.acc.blocked += 1;
                     } else {
@@ -538,7 +547,8 @@ where
             .lock()
             .expect("conformance: export-p's accumulator"),
     );
-    if acc.errors > 0 {
+    // B9: under `--assertions-as-err` only a failed assertion in main refuses the run.
+    if acc.errors > 0 && (!cc.config.assertions_as_err || acc.main_asserts > 0) {
         return Err(ExportError::SpecErrors(acc.errors));
     }
     if shared.cancel.is_cancelled() {
@@ -565,6 +575,7 @@ where
                     graphs_complete: acc.complete,
                     graphs_blocked: acc.blocked,
                     shape: acc.shape,
+                    assertions: acc.assertions,
                 },
                 max_worker_lines: acc.max_worker_lines,
                 merged_bytes,
@@ -601,6 +612,7 @@ where
             graphs_complete: acc.complete,
             graphs_blocked: acc.blocked,
             shape,
+            assertions: acc.assertions,
         },
         max_worker_lines: acc.max_worker_lines,
         merged_bytes,

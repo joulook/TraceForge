@@ -542,6 +542,12 @@ impl ConfBuilder {
         }
     }
 
+    /// P5 amendment 1 (B9): `--assertions-as-err` (see `Config::assertions_as_err`). Default `false`.
+    pub fn assertions_as_err(mut self, on: bool) -> Self {
+        self.config.assertions_as_err = on;
+        self
+    }
+
     /// `SVERIFY-P` I4-3: the per-phase `VmHWM` resets of [`Engine::SverifyP`]
     /// — read by that engine only. Default off; the driver's per-row child
     /// turns it on. See `ConfConfig::phase_peaks`.

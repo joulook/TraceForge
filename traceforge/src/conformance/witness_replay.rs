@@ -113,7 +113,11 @@ fn forced(l: &LabelEnum, index: &HashMap<crate::ThreadId, usize>) -> Option<Ev> 
     Some(match l {
         LabelEnum::Begin(_) => Ev::Begin,
         LabelEnum::End(_) => Ev::End,
-        LabelEnum::Block(_) => Ev::Blk,
+        // P5 amendment 1, addendum 1: a failed `assert_msg` is the graph's `ERROR(<msg>)`.
+        LabelEnum::Block(b) => match b.msg() {
+            Some(m) => Ev::Error(m.to_owned()),
+            None => Ev::Blk,
+        },
         LabelEnum::TCreate(c) => Ev::TCreate(*index.get(&c.cid())?),
         LabelEnum::TJoin(j) => Ev::TJoin(*index.get(&j.cid())?),
         _ => return None,
@@ -166,6 +170,13 @@ fn same_kind(a: &Ev, b: &Ev) -> bool {
 
 /// Replays the checked graph `rec` with the program `f` under `config`.
 pub(crate) fn replay(config: Config, f: Arc<dyn Fn() + Send + Sync>, rec: &Graph) -> Result<Replay, String> {
+    // P5 amendment 1 (B9): a graph with an `ERROR` comes from an `--assertions-as-err` run; its
+    // stopped thread is replayed as summarised: suspended at the assertion, and a join of it
+    // returns `Err` (`thread::AssertionStopped`, `Must::stopped_at_assertion`).
+    let mut config = config;
+    if rec.events.iter().flatten().any(|e| matches!(e, Ev::Error(_))) {
+        config.assertions_as_err = true;
+    }
     let names = &rec.names;
     let mut warnings = Vec::new();
     let total: usize = rec.events.iter().map(Vec::len).sum();
@@ -290,11 +301,14 @@ pub(crate) fn replay(config: Config, f: Arc<dyn Fn() + Send + Sync>, rec: &Graph
                         };
                         let differs = match (exp, &have) {
                             (Ev::TCreate(a), Ev::TCreate(b)) | (Ev::TJoin(a), Ev::TJoin(b)) => (a != b).then_some("child"),
-                            (Ev::End | Ev::Blk | Ev::Error(_), Ev::End | Ev::Blk) => {
-                                (!same_kind(exp, &have)).then_some("status")
+                            // An `ERROR` matches only the same message (§8.5: the same check
+                            // with the same message at the same point).
+                            (Ev::End | Ev::Blk | Ev::Error(_), Ev::End | Ev::Blk | Ev::Error(_)) => {
+                                (!same_kind(exp, &have) || (matches!(exp, Ev::Error(_)) && exp != &have))
+                                    .then_some("status")
                             }
                             (Ev::End | Ev::Blk | Ev::Error(_), _) => Some("overrun"),
-                            (_, Ev::End | Ev::Blk) => Some("early-end"),
+                            (_, Ev::End | Ev::Blk | Ev::Error(_)) => Some("early-end"),
                             _ => (!same_kind(exp, &have)).then_some("event"),
                         };
                         if let Some(kind) = differs {

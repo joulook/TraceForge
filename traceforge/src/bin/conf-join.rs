@@ -216,6 +216,9 @@ fn main() -> ExitCode {
     };
     match joined {
         Ok(report) => {
+            if let Some(note) = report.merge_note() {
+                eprintln!("conf-join: {note}");
+            }
             print!("{}", report.render());
             print!("{}", report.measurements(started.elapsed().as_millis()));
             ExitCode::from(report.exit_code())

@@ -173,6 +173,9 @@ pub struct Stats {
     pub coverage: CoverageInfo,
     /// Maximum number of events across all execution graphs (complete or blocked)
     pub max_graph_events: usize,
+    /// Executions whose failed assertions (`traceforge::assert`) are all in threads other than main;
+    /// counted only under `--assertions-as-err` (P5 amendment 1, B9; printed by `count`).
+    pub assertions: usize,
 }
 
 impl Stats {
@@ -182,6 +185,7 @@ impl Stats {
         }
         self.execs += rhs.execs;
         self.block += rhs.block;
+        self.assertions += rhs.assertions;
         self.coverage.merge(&rhs.coverage);
         if rhs.max_graph_events > self.max_graph_events {
             self.max_graph_events = rhs.max_graph_events;
@@ -314,6 +318,11 @@ pub struct Config {
     pub(crate) thread_threshold: u32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) dump_large_graph: bool,
+    /// P5 amendment 1 (B9), `--assertions-as-err`: the conformance exports and the online check
+    /// summarise a failed `traceforge::assert` outside main (status `err`) and count the
+    /// executions; `count` counts them. Off: every output as before (not serialized when off).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) assertions_as_err: bool,
     pub(crate) warnings_as_errors: bool,
     pub(crate) keep_going_after_error: bool,
     pub(crate) mode: ExplorationMode,
@@ -395,6 +404,7 @@ impl ConfigBuilder {
             progress_report: 0,
             thread_threshold: 1000,
             dump_large_graph: false,
+            assertions_as_err: false,
             warnings_as_errors: false,
             keep_going_after_error: false,
             mode: ExplorationMode::Verification,
@@ -2225,6 +2235,17 @@ pub fn assume_impl(cond: bool, macro_info: Option<(&str, &str, u32)>) {
 /// panics on failure, but TraceForge's assert can carry on with the search if the `keep_going_after_error`
 /// flag is set in the configuration.
 pub fn assert(cond: bool) {
+    assert_inner(cond, None)
+}
+
+/// [`assert`] with a message (P5 amendment 1, addendum 1). The message is kept with the failed
+/// assertion: under `--assertions-as-err` a failed `assert_msg` in a thread other than main ends
+/// that thread's witness with `ERROR(<msg>)`. Otherwise it behaves exactly as [`assert`].
+pub fn assert_msg(cond: bool, msg: &str) {
+    assert_inner(cond, if cond { None } else { Some(msg.to_owned()) })
+}
+
+fn assert_inner(cond: bool, msg: Option<String>) {
     if !cond {
         // `P4-ENUMERATOR` criterion 9: inside a conformance **probe** of the
         // specification, a failed assertion is installed and the thread is
@@ -2239,7 +2260,7 @@ pub fn assert(cond: bool) {
             let pos = s.next_pos();
             s.must
                 .borrow_mut()
-                .handle_block(Block::new(pos, BlockType::Assert));
+                .handle_block(Block::assert(pos, msg.clone()));
             true
         });
         if probing {
@@ -2254,10 +2275,15 @@ pub fn assert(cond: bool) {
                 switch();
             }
         }
-        ExecutionState::with(|s| {
+        // P5 amendment 1 (B9): under `--assertions-as-err` a failed assertion outside main is
+        // summarised: the thread stops at it (suspended below, as in a probe, so no later
+        // operation of its user code runs) and a join of it returns `Err` (`Must::handle_tjoin`).
+        let summarised = ExecutionState::with(|s| {
             let pos = s.next_pos();
 
             let mut must = s.must.borrow_mut();
+            let summarised =
+                must.config().assertions_as_err && pos.thread != crate::thread::main_thread_id();
             if must.conf_active() {
                 // §4.4. Conformance forces `keep_going_after_error`, so this
                 // branch is taken ahead of the flag test below rather than
@@ -2268,8 +2294,8 @@ pub fn assert(cond: bool) {
                 } else {
                     "<unknown>".into()
                 };
-                must.conf_assert_failure(name, pos);
-                return;
+                must.conf_assert_failure(name, pos, msg.clone());
+                return summarised;
             }
             if must.config().keep_going_after_error {
                 let name = if let Some(task) = s.try_current() {
@@ -2279,7 +2305,7 @@ pub fn assert(cond: bool) {
                     "<unknown>".into()
                 };
                 // block the current execution but continue
-                must.handle_block(Block::new(pos, BlockType::Assert));
+                must.handle_block(Block::assert(pos, msg.clone()));
                 // the assertion violation is reported only if the execution graph is consistent
                 // needed for semantics like Mailbox which generate executions under causal delivery and which need to be filtered to satisfy the stronger mailbox semantics
                 if must.is_consistent() {
@@ -2289,7 +2315,7 @@ pub fn assert(cond: bool) {
             } else {
                 // call system assert and panic
                 // Add a block node to the graph
-                must.handle_block(Block::new(pos, BlockType::Assert));
+                must.handle_block(Block::assert(pos, msg.clone()));
                 // as above, we report the assertion violation only if the execution graph is consistent
                 if must.is_consistent() {
                     info!("Error Detected!");
@@ -2301,7 +2327,13 @@ pub fn assert(cond: bool) {
                     assert!(cond);
                 }
             }
+            summarised
         });
+        if summarised {
+            loop {
+                switch();
+            }
+        }
     }
 }
 

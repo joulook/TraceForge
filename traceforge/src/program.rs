@@ -185,6 +185,10 @@ Stable subcommands:
       --stream (without --graphs; also in parallel): the lines go to disk as they are produced
       and are merged in byte order at the end; per distinct line two 128-bit hashes (the
       line's and its shape's) stay in memory, and the summaries of lines that name threads.
+      --assertions-as-err (export impl, count impl, online): a failed traceforge::assert in a
+      thread other than main is summarised with status `err` (the other threads run on); the
+      run prints `assertions: N execution(s) had a failed assertion`, and export and count
+      exit 1 when N > 0 (export still writes the file). In main it is refused as before.
   online --spec FILE [--out FILE [--program S] [--size S] [--graphs PATH [--graphs-limit N]]]
          [--witness PATH] [--stop-at-first] [--budget N] [--no-pairing-check] [--model M]
          [--seed N] [-- ARGS]
@@ -234,6 +238,8 @@ struct Opts {
     stop_at_first: bool,
     only_blocked: bool,
     stream: bool,
+    /// P5 amendment 1 (B9): summarise a failed assertion outside main as `err`.
+    assertions_as_err: bool,
     distinct: bool,
     out: Option<String>,
     witness: Option<String>,
@@ -262,6 +268,7 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
         stop_at_first: false,
         only_blocked: false,
         stream: false,
+        assertions_as_err: false,
         distinct: false,
         out: None,
         witness: None,
@@ -317,6 +324,7 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
             "--stop-at-first" => o.stop_at_first = true,
             "--only-blocked" => o.only_blocked = true,
             "--stream" => o.stream = true,
+            "--assertions-as-err" => o.assertions_as_err = true,
             "--distinct" => o.distinct = true,
             "--audit-graphs" => {
                 o.graph_audit = Some(Default::default());
@@ -350,7 +358,16 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
     Ok(o)
 }
 
+/// P5 amendment 1 (B9): the line `export`, `count` and `online` print under `--assertions-as-err`
+/// (the same line as JMC's).
+fn assertions_line(n: usize) -> String {
+    format!("assertions: {n} execution(s) had a failed assertion\n")
+}
+
 fn check_witness(cmd: &str, o: &Opts) -> Result<(), String> {
+    if o.assertions_as_err && !matches!(cmd, "export" | "count" | "online") {
+        return Err("--assertions-as-err requires export, count or online".to_owned());
+    }
     if o.only_blocked && (cmd != "export" || o.threads > 1 || o.graphs.is_some()) {
         return Err("--only-blocked requires export, --threads 1 and no --graphs".to_owned());
     }
@@ -613,6 +630,7 @@ fn config_of(o: &Opts) -> Config {
     }
     let mut config = b.with_dump_large_graph(o.dump_large_graph).build();
     config.graph_audit = o.graph_audit.clone();
+    config.assertions_as_err = o.assertions_as_err;
     config
 }
 
@@ -722,6 +740,10 @@ fn run_named_roles(
                 Ok(f) => f,
                 Err(e) => return fail(e),
             };
+            // P5 amendment 1 (B9): a specification raises no assertion (§6.4).
+            if o.assertions_as_err && args[1] == "spec" {
+                return fail("--assertions-as-err requires the implementation side".to_owned());
+            }
             let config = count_config(&o);
             let side = if args[1] == "spec" {
                 measure::Side::Spec
@@ -733,11 +755,15 @@ fn run_named_roles(
             let explore_ms = explore_started.elapsed().as_millis();
             *block =
                 measure::of_count(&stats, side, explore_ms, started.elapsed().as_millis()).render();
-            (
-                format!("execs={} blocked={}\n{}", stats.execs, stats.block,
-                    stats.threshold.as_ref().map(|r| format!("{r}\n")).unwrap_or_default()),
-                0,
-            )
+            let mut text = format!("execs={} blocked={}\n{}", stats.execs, stats.block,
+                stats.threshold.as_ref().map(|r| format!("{r}\n")).unwrap_or_default());
+            // P5 amendment 1 (B9): the assertion count, and exit 1 when it is not 0.
+            if o.assertions_as_err {
+                text.push_str(&assertions_line(stats.assertions));
+                (text, u8::from(stats.assertions > 0))
+            } else {
+                (text, 0)
+            }
         }
         "export" => {
             let o = match parse_opts(&args[2.min(args.len())..], default_model) {
@@ -751,6 +777,10 @@ fn run_named_roles(
                 Ok(f) => f,
                 Err(e) => return fail(e),
             };
+            // P5 amendment 1 (B9): a specification raises no assertion (§6.4).
+            if o.assertions_as_err && args[1] == "spec" {
+                return fail("--assertions-as-err requires the implementation side".to_owned());
+            }
             let Some(out) = o.out.clone() else {
                 return fail("export needs --out FILE".to_string());
             };
@@ -763,6 +793,7 @@ fn run_named_roles(
                 .engine(engine)
                 .threads(o.threads)
                 .index(IndexKind::Set)
+                .assertions_as_err(o.assertions_as_err)
                 .build()
             {
                 Ok(cc) => cc,
@@ -858,7 +889,13 @@ fn run_named_roles(
                         text.push_str(&rep.summary_line());
                         rep.append(block);
                     }
-                    (text, 0)
+                    // P5 amendment 1 (B9): the assertion count, and exit 1 when it is not 0.
+                    if o.assertions_as_err {
+                        text.push_str(&assertions_line(s.assertions));
+                        (text, u8::from(s.assertions > 0))
+                    } else {
+                        (text, 0)
+                    }
                 }
                 (Err(e), _) => (format!("{bin}: export refused: {e}\n"), 2),
             }
@@ -938,7 +975,7 @@ fn run_named_roles(
             ];
             let flags = [
                 "--stop-at-first", "--dump-large-graph", "--audit-graphs", "--no-pairing-check",
-                "--only-blocked", "--stream",
+                "--only-blocked", "--stream", "--assertions-as-err",
             ];
             if let Some(a) = foreign_option(&args[1..], &valued, &flags) {
                 return fail(format!("online does not take `{a}`"));
@@ -1076,6 +1113,10 @@ fn run_named_roles(
                         eprintln!("{warning}");
                     }
                     let mut text = r.render();
+                    // P5 amendment 1 (B9): the assertion count; the exit stays the verdict's.
+                    if o.assertions_as_err {
+                        text.push_str(&assertions_line(r.assertions));
+                    }
                     // `--graphs`: the store, once the --out file is written, from that file's
                     // header (without the online fields) and lines.
                     if let (Some(st), Some((out, _))) = (&store_opts, &r.out_written) {

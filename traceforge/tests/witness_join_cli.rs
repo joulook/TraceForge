@@ -186,6 +186,15 @@ fn with(graph: &str, join: &str, nearest: &str) -> String {
     graph.replace(old, &format!(",\"join\":{join},\"nearest\":{nearest},"))
 }
 
+/// `stderr` without `--merge`'s `conf-join: merge: …` line (P5 amendment 1, Part B), which must
+/// be there exactly when `merge`; stdout never carries it.
+fn without_merge_note(stderr: &str, merge: bool) -> String {
+    let (notes, rest): (Vec<&str>, Vec<&str>) =
+        stderr.lines().partition(|l| l.starts_with("conf-join: merge: spec_groups="));
+    assert_eq!(notes.len(), usize::from(merge), "the merge line: {stderr}");
+    rest.iter().map(|l| format!("{l}\n")).collect()
+}
+
 fn files(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).map(|r| r.map(|e| e.unwrap().file_name()
         .into_string().unwrap()).collect()).unwrap_or_default();
@@ -287,7 +296,8 @@ fn graphs_and_index_match_the_join_byte_for_byte() {
             if merge { flags.push("--merge"); }
             if decide { flags.push("--decide"); }
             let (o, e, c, w) = m.join(&flags, &format!("w-{mode}-{decide}"));
-            assert_eq!((c, e.as_str()), (1, ""), "{o}");
+            // P5 amendment 1, Part B: `--merge` writes its statistics line on stderr only.
+            assert_eq!((c, without_merge_note(&e, merge).as_str()), (1, ""), "{o}");
             check_witness_dir(&m, &o, &w, mode, decide, &ALL_OK, Some(&m.spec_store()), &m.impl_store());
         }
     }
@@ -898,7 +908,7 @@ fn nearest_with_two_effective_orders() {
             args.extend(["--decide-budget", "0", "--witness-nearest", nearest_n, "--witness-dir", w.to_str().unwrap(),
                 spec.to_str().unwrap(), imp.to_str().unwrap()]);
             let (o, e, c) = conf_join(&args);
-            assert_eq!((c, e.as_str()), (1, ""), "{o}");
+            assert_eq!((c, without_merge_note(&e, merge).as_str()), (1, ""), "{o}");
             let p = printed(&o);
             assert_eq!(p.len(), 1, "{o}");
             let k = if spec_variant == "each" { 2 } else { 3 };

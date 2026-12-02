@@ -792,6 +792,10 @@ pub struct ExportStats {
     pub(crate) graphs_complete: usize,
     pub(crate) graphs_blocked: usize,
     pub(crate) shape: crate::conformance::measure::Shape,
+    /// P5 amendment 1 (B9), `--assertions-as-err`: the executions that had a failed assertion in a
+    /// thread other than main (summarised with status `err` where the thread is visible). 0
+    /// without the option, which refuses such a run instead.
+    pub assertions: usize,
 }
 
 /// `B`'s test seams for [`export_with`] (MEAS-2); inert outside tests.
@@ -1027,6 +1031,29 @@ where
     (r.map(|(stats, _, _)| stats), report)
 }
 
+/// P5 amendment 1 (B9): whether an execution's graph has a failed assertion (`Block(Assert)`)
+/// in a thread other than main, and in main. Every index is scanned, as `status_of` does, so a
+/// later block cannot hide the assertion.
+pub(crate) fn assert_threads(g: &ExecutionGraph) -> (bool, bool) {
+    use crate::event::Event;
+    use crate::event_label::{BlockType, LabelEnum};
+    let main = crate::thread::main_thread_id();
+    let (mut other, mut in_main) = (false, false);
+    for t in g.thread_ids() {
+        let failed = (0..g.thread_size(t) as u32).any(|i| {
+            matches!(g.label(Event::new(t, i)), LabelEnum::Block(b) if matches!(b.btype(), BlockType::Assert))
+        });
+        if failed {
+            if t == main {
+                in_main = true;
+            } else {
+                other = true;
+            }
+        }
+    }
+    (other, in_main)
+}
+
 #[allow(clippy::type_complexity)]
 fn export_inner<P>(
     cc: &ConfConfig,
@@ -1083,11 +1110,14 @@ where
     }));
     let stream_refusal: Rc<RefCell<Option<ExportError>>> = Rc::new(RefCell::new(None));
     let path_text = path.display().to_string();
+    // B9: (executions with a failed assertion outside main only, executions with one in main).
+    let asserts = Rc::new(std::cell::Cell::new((0usize, 0usize)));
     let sink: CompletionSink = {
         let refusal = Rc::clone(&refusal);
         let payload_refusal = Rc::clone(&payload_refusal);
         let spill = Rc::clone(&spill);
         let stream_refusal = Rc::clone(&stream_refusal);
+        let asserts = Rc::clone(&asserts);
         let state = Rc::clone(&state);
         let probe = Rc::clone(&probe);
         let audit = cc.config.graph_audit.clone();
@@ -1102,6 +1132,12 @@ where
             }
             let (events, messages) = Shape::graph_counts(g);
             let blocked = g.check_blocked().is_some();
+            // B9: count the executions with a failed assertion (refused below without the option).
+            let (other, in_main) = assert_threads(g);
+            if other || in_main {
+                let (a, m) = asserts.get();
+                asserts.set((a + usize::from(other && !in_main), m + usize::from(in_main)));
+            }
             if only_blocked && !blocked {
                 // Counted as a completion, never summarised, indexed or stored.
                 state.borrow_mut().2 += 1;
@@ -1212,7 +1248,9 @@ where
     if let SearchEnd::Threshold(reason) = run.end.clone() {
         return Err(ExportError::Threshold(reason));
     }
-    if errors > 0 {
+    // B9: under `--assertions-as-err` only a failed assertion in main refuses the run (today's
+    // rule); without the option every one does.
+    if errors > 0 && (!cc.config.assertions_as_err || asserts.get().1 > 0) {
         return Err(ExportError::SpecErrors(errors));
     }
     if run.end != SearchEnd::StateSpaceExhausted {
@@ -1264,6 +1302,7 @@ where
             graphs_complete: complete,
             graphs_blocked: blocked,
             shape,
+            assertions: asserts.get().0,
         };
         return Ok((stats, text, Vec::new()));
     }
@@ -1311,6 +1350,7 @@ where
         graphs_complete: complete,
         graphs_blocked: blocked,
         shape,
+        assertions: asserts.get().0,
     };
     Ok((stats, text, kept))
 }
@@ -2144,6 +2184,27 @@ pub struct PreRead {
 /// its `n`.
 type ReadLine = (usize, String, CompactSummary, Option<u64>);
 
+/// P5 amendment 1, C19: the refusal of a specification line with status `err`, in the pairing
+/// check's words (the pairing check prefixes the file; the readers add it themselves).
+pub(crate) fn c19_text(number: usize) -> String {
+    format!("line {number} has status err (a specification raises no assertion)")
+}
+
+/// Whether a summary has a role with status `err`.
+pub(crate) fn has_err(summary: &CompactSummary, names: &[String]) -> bool {
+    names.iter().any(|n| summary.sig.status(n) == Some(Status::Errored))
+}
+
+/// C19 on a specification read whole (the plain join, `online --spec`): it holds without the
+/// pairing check (`--no-pairing-check`), as the readers' own refusals do.
+pub(crate) fn refuse_spec_err(file: &ReadFile, path: &Path) -> Result<(), JoinError> {
+    let names = sorted_names(&file.head.visible);
+    match file.lines.iter().find(|(_, _, s)| has_err(s, &names)) {
+        Some((n, _, _)) => Err(JoinError(format!("{}: {}", path.display(), c19_text(*n)))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn read_file(path: &Path) -> Result<ReadFile, JoinError> {
     let raw = FileLines::open(path).map_err(|e| JoinError(format!("{}: {e}", path.display())))?;
     read_lines(path, raw)
@@ -2412,6 +2473,7 @@ fn conf_join_inner(
             s.head.enumeration.name()
         )));
     }
+    refuse_spec_err(&s, spec)?;
     if s.head.model != i.head.model {
         return Err(JoinError(format!(
             "the two models differ: {} and {}",
@@ -2539,6 +2601,8 @@ struct SortedReader {
     last_key: Option<String>,
     /// Lines handed out so far (the file's summary count at EOF).
     count: usize,
+    /// C19: set on the specification side; a line with status `err` is refused.
+    refuse_err: bool,
 }
 
 impl SortedReader {
@@ -2567,6 +2631,7 @@ impl SortedReader {
                 number: 1,
                 last_key: None,
                 count: 0,
+                refuse_err: false,
             },
         ))
     }
@@ -2584,6 +2649,9 @@ impl SortedReader {
         self.number += 1;
         let l = l.map_err(|e| self.at(e.to_string()))?;
         let (key, summary, n) = parse_line_n(&l, &self.names).map_err(|e| self.at(e))?;
+        if self.refuse_err && has_err(&summary, &self.names) {
+            return Err(JoinError(format!("{}: {}", self.path.display(), c19_text(self.number))));
+        }
         if let Some(prev) = &self.last_key {
             match key.as_str().cmp(prev.as_str()) {
                 std::cmp::Ordering::Equal => {
@@ -2672,6 +2740,8 @@ fn conf_join_merge_inner(
     let mut decide_wall = Duration::ZERO;
     let join_started = Instant::now();
     let (shead, mut sr) = SortedReader::open(spec)?;
+    // C19: the specification side refuses a line with status `err`.
+    sr.refuse_err = true;
     let (ihead, mut ir) = SortedReader::open(imp)?;
     if shead.enumeration != Enumeration::Complete {
         return Err(JoinError(format!(

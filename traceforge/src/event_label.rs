@@ -1411,6 +1411,11 @@ pub(crate) enum BlockType {
 pub(crate) struct Block {
     label: EventLabel,
     btype: BlockType,
+    /// P5 amendment 1, addendum 1: the message of a failed `traceforge::assert_msg` (an
+    /// `Assert` block only); `None` for `traceforge::assert` and every other block. Not
+    /// serialized when `None`, so replay data without a message is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    msg: Option<String>,
 }
 
 impl Block {
@@ -1418,11 +1423,26 @@ impl Block {
         Self {
             label: EventLabel::new(pos),
             btype: t,
+            msg: None,
+        }
+    }
+
+    /// An `Assert` block carrying the failed assertion's message, if it has one.
+    pub(crate) fn assert(pos: Event, msg: Option<String>) -> Self {
+        Self {
+            label: EventLabel::new(pos),
+            btype: BlockType::Assert,
+            msg,
         }
     }
 
     pub(crate) fn btype(&self) -> &BlockType {
         &self.btype
+    }
+
+    /// The failed assertion's message (`traceforge::assert_msg`), if any.
+    pub(crate) fn msg(&self) -> Option<&str> {
+        self.msg.as_deref()
     }
 }
 

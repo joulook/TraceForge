@@ -205,7 +205,15 @@ fn render(g: &ExecutionGraph, iteration: usize, line: &str) -> Result<String, St
             let event = match label {
                 LabelEnum::Begin(_) => "BEGIN".to_owned(),
                 LabelEnum::End(_) => "END".to_owned(),
-                LabelEnum::Block(_) => "BLK".to_owned(),
+                // P5 amendment 1, addendum 1: a failed `assert_msg` ends its thread with its
+                // message; every other block (a plain `assert` included) stays `BLK`.
+                LabelEnum::Block(b) => match b.msg() {
+                    Some(m) => {
+                        printable(m)?;
+                        format!("ERROR({m})")
+                    }
+                    None => "BLK".to_owned(),
+                },
                 LabelEnum::TCreate(c) => {
                     let (child, name) = names[&c.cid()];
                     format!("TCREATE({child}:\"{name}\")")

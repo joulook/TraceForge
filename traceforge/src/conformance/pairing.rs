@@ -1,6 +1,6 @@
 //! The pairing check: before two summary files are compared, verify the
 //! restrictions a meaningful join needs, each reported with its row (`C2` …
-//! `C18`) of the release-1 comparison contract between JMC's and TraceForge's
+//! `C19`) of the release-1 comparison contract between JMC's and TraceForge's
 //! summary files.
 //!
 //! The rows checked here, on the files alone:
@@ -34,6 +34,9 @@
 //!   type, so C18 cannot fail on the files alone: it is the programs'
 //!   obligation. A value tagged `ThreadId` or `Tid` (the names of the two tools'
 //!   identity types) is a warning that it may be a raw identity.
+//! - **C19** (P5 amendment 1): no specification line has status `err`, since a
+//!   specification raises no assertion. A failure; the specification-side readers
+//!   (both joins, `online --spec`) also refuse such a line without the check.
 //!
 //! `online --spec` runs the same check with the program in the
 //! implementation file's place ([`check_pairing_program`]): its visible names,
@@ -162,8 +165,8 @@ pub fn check_pairing_keep(
 ) -> Result<(PairingReport, Option<PreRead>), JoinError> {
     let keep = keep && !opts.merge;
     let mut report = PairingReport::default();
-    let (s, sf) = read_side(spec, opts, &mut report, keep)?;
-    let (i, imf) = read_side(imp, opts, &mut report, keep)?;
+    let (s, sf) = read_side(spec, opts, &mut report, keep, true)?;
+    let (i, imf) = read_side(imp, opts, &mut report, keep, false)?;
     unit_fields(&s, "specification", &mut report);
     unit_fields(&i, "implementation", &mut report);
     compare(&s, &i, true, &mut report);
@@ -187,7 +190,7 @@ pub fn check_pairing_program(
     opts: PairingOpts,
 ) -> Result<PairingReport, JoinError> {
     let mut report = PairingReport::default();
-    let (s, _) = read_side(spec, opts, &mut report, false)?;
+    let (s, _) = read_side(spec, opts, &mut report, false, true)?;
     let i = Side {
         visible: Some(program.visible.clone()),
         roles: Some(program.roles.clone()),
@@ -318,6 +321,7 @@ fn read_side(
     opts: PairingOpts,
     report: &mut PairingReport,
     keep: bool,
+    spec: bool,
 ) -> Result<(Side, Option<ReadFile>), JoinError> {
     let at = |line: Option<usize>, what: String| {
         JoinError(match line {
@@ -418,6 +422,17 @@ fn read_side(
             };
             parse_line_scan(&l, &sorted, &mut on_tag, Some(&mut lens))
         };
+        // C19 (P5 amendment 1): no specification line has status `err`.
+        if spec {
+            if let Ok((_, summary, _)) = &parsed {
+                if sorted
+                    .iter()
+                    .any(|n| summary.sig.status(n) == Some(crate::conformance::morphism::Status::Errored))
+                {
+                    fail(report, "C19", crate::conformance::interchange::c19_text(number));
+                }
+            }
+        }
         match &parsed {
             Ok((_, summary, _)) => {
                 // C10, on the counts and words the reader accepted (the same
@@ -456,6 +471,14 @@ fn read_side(
                 let Value::Object(m) = &v else {
                     return Err(at(Some(number), "the line is not a JSON object".into()));
                 };
+                // C19 on the line's text when the reader refuses it.
+                if spec {
+                    if let Some(Value::Object(sm)) = m.get("statuses") {
+                        if sm.values().any(|v| v.as_str() == Some("err")) {
+                            fail(report, "C19", crate::conformance::interchange::c19_text(number));
+                        }
+                    }
+                }
                 if let Some(Value::Array(cs)) = m.get("counts") {
                     c10_counts(cs.iter().filter_map(Value::as_u64), opts, number, report, &fail, &warn);
                 }

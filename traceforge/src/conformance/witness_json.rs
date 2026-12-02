@@ -453,7 +453,9 @@ pub(crate) fn check_graph(text: &str) -> Result<Graph, String> {
                     created[*c] += 1;
                 }
                 Ev::TJoin(c) => {
-                    if *c == 0 || !matches!(events[*c].last(), Some(Ev::End)) {
+                    // P5 amendment 1, §8.2: a joined thread ends in `END`, or in `ERROR` when it
+                    // stopped at a summarised assertion (main's join of it returns).
+                    if *c == 0 || !matches!(events[*c].last(), Some(Ev::End | Ev::Error(_))) {
                         return Err(format!("G4: thread {c} is joined but does not end"));
                     }
                 }
