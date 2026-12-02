@@ -143,6 +143,52 @@ enum DbgError {
     PayloadThread(String),
 }
 
+/// Most distinct `Debug` texts whose parse [`parse_dbg`] keeps per thread.
+const DBG_CACHE_ENTRIES: usize = 1 << 16;
+
+/// Longest `Debug` text [`parse_dbg`] keeps (bytes): with [`DBG_CACHE_ENTRIES`] it bounds the keys at
+/// 64 MiB per thread (the parsed trees, bounded by their texts, and the map's overhead come on top,
+/// per live thread); a longer text is parsed every time.
+const DBG_CACHE_TEXT: usize = 1 << 10;
+
+thread_local! {
+    /// The parse of a value's `Debug` text, by the text (a pure function of it, so
+    /// it is shared by every run on the thread). Only complete parses are kept; the rendering with
+    /// thread names and the payload check, which depend on the execution, are not cached.
+    static DBG_CACHE: std::cell::RefCell<HashMap<String, std::rc::Rc<DbgVal>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// `text` parsed as a whole (as `DbgParser::value` with the whole text consumed), from the cache
+/// when it was parsed before on this thread. A parse error is the parser's, never cached.
+fn parse_dbg(text: &str) -> Result<std::rc::Rc<DbgVal>, DbgError> {
+    if let Some(v) = DBG_CACHE.with(|c| c.borrow().get(text).cloned()) {
+        return Ok(v);
+    }
+    let mut p = DbgParser { s: text, pos: 0 };
+    let x = p.value()?;
+    if p.pos != text.len() {
+        return Err(DbgError::Unparsed(p.pos));
+    }
+    let x = std::rc::Rc::new(x);
+    DBG_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() < DBG_CACHE_ENTRIES && text.len() <= DBG_CACHE_TEXT {
+            c.insert(text.to_owned(), std::rc::Rc::clone(&x));
+        }
+    });
+    Ok(x)
+}
+
+/// Test-only: the entries [`parse_dbg`] holds on this thread, and whether it holds `text`.
+#[cfg(test)]
+pub(crate) fn dbg_cache_probe(text: &str) -> (usize, bool) {
+    DBG_CACHE.with(|c| {
+        let c = c.borrow();
+        (c.len(), c.contains_key(text))
+    })
+}
+
 /// The parser of derived `Debug` text: its separators are exactly `", "` and
 /// `": "`, a braced body is `" { "` … `" }"`; anything else refuses.
 struct DbgParser<'a> {
@@ -586,9 +632,8 @@ fn check_payloads(
                 Obs::Recv(None) => continue,
             };
             let text = format!("{:?}", &*v.val);
-            let mut p = DbgParser { s: &text, pos: 0 };
-            if let Ok(parsed) = p.value() {
-                if p.pos == text.len() {
+            if let Ok(parsed) = parse_dbg(&text) {
+                {
                     if let Err(DbgError::PayloadThread(reason)) = check_payload(&parsed, g, roles) {
                         return Err(ExportError::PayloadThread {
                             type_name: v.type_name.clone(),
@@ -629,14 +674,7 @@ fn encode_with(
     undeclared_as_set: bool,
 ) -> Result<String, ExportError> {
     let text = format!("{:?}", &*v.val);
-    let mut p = DbgParser { s: &text, pos: 0 };
-    let parsed = p.value().and_then(|x| {
-        if p.pos == text.len() {
-            Ok(x)
-        } else {
-            Err(DbgError::Unparsed(p.pos))
-        }
-    });
+    let parsed = parse_dbg(&text);
     let mut out = String::new();
     let rendered = parsed.and_then(|x| {
         render_dbg(&x, threads, &mut out)?;

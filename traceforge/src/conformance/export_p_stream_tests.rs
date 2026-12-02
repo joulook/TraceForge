@@ -1219,3 +1219,8 @@ mod gz_chunks {
 /// The export progress line's tests: declared here, in a test file.
 #[path = "export_progress_tests.rs"]
 mod export_progress_tests;
+
+/// `DBG_CACHE`: declared here, in a test file, so the tests need no
+/// edit of interchange.rs; they use crate-visible items only.
+#[path = "dbg_cache_tests.rs"]
+mod dbg_cache_tests;
