@@ -531,7 +531,7 @@ fn refusals() {
     let g = d.join("graphs");
     let gp = g.to_str().unwrap();
     let stream_msg = "--stream requires export and no --graphs";
-    let ob_msg = "--only-blocked requires export, --threads 1 and no --graphs";
+    let ob_msg = "--only-blocked requires export and --threads 1";
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
             vec![

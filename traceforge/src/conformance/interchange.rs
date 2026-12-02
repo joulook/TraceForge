@@ -1084,7 +1084,10 @@ where
 /// specification: its header says `enumeration: bounded` (the rest of the header is the full
 /// export's), so a join refuses it as a specification (pairing C4). The payload checks and the
 /// encoding apply to the blocked executions only, so a run whose full export is refused for a
-/// value only a completed execution holds is not refused here.
+/// value only a completed execution holds is not refused here. With a graph store (`--graphs`)
+/// the store is built from the same filtered stream: one graph per blocked line,
+/// the first execution of each (subject to `--graphs-limit` and the store's own refusals, which
+/// are reported without failing the export); completed executions are never stored.
 #[allow(clippy::type_complexity)]
 pub(crate) fn export_with_store<P>(
     cc: &ConfConfig,

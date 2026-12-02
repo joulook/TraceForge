@@ -394,7 +394,7 @@ fn flag_after_double_dash_is_a_program_argument() {
 
 // ------------------------------------------------------------------ item 5 --
 
-const REFUSAL: &str = "--only-blocked requires export, --threads 1 and no --graphs";
+const REFUSAL: &str = "--only-blocked requires export and --threads 1";
 
 fn refused(args: &[&str]) {
     let (t, c) = cli(args);
@@ -448,6 +448,8 @@ fn refusals() {
         "--only-blocked",
         "--graphs",
         gp,
+        "--threads",
+        "2",
         "--",
         "mixed",
     ]);
@@ -458,12 +460,16 @@ fn refusals() {
         o,
         "--graphs",
         gp,
+        "--threads",
+        "4",
         "--only-blocked",
         "--",
         "mixed",
     ]);
     assert!(!out.exists(), "a refused export writes no file");
     assert!(!g.exists(), "a refused export writes no store");
+    // `--only-blocked --graphs` is accepted now (see `only_blocked_graphs.rs`);
+    // with `--threads N > 1` it is refused, above, by `--only-blocked`'s own rule.
 }
 
 // ------------------------------------------------------------------ item 6 --

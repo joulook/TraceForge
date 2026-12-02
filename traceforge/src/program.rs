@@ -180,8 +180,10 @@ Stable subcommands:
       decompressed, it is byte for byte the plain file. Every reader of summary files
       (online --spec, conf-join) detects gzip by its first two bytes, so plain and
       compressed files, TraceForge's or JMC's, can be mixed.
-      --only-blocked (sequential, without --graphs): only the blocked executions' lines;
-      the others are counted, not summarised; the header says `enumeration: bounded`.
+      --only-blocked (sequential): only the blocked executions' lines; the others are
+      counted, not summarised; the header says `enumeration: bounded`. With --graphs the
+      store holds one graph per blocked line (within --graphs-limit; a graph the store
+      refuses is reported, not fatal).
       --stream (the sequential default without --graphs; also in parallel): the lines go to
       disk as they are produced (chunks in <out>.chunks, about the file's size at the end) and
       are merged in byte order at the end; per distinct line two 128-bit hashes (the line's
@@ -377,8 +379,8 @@ fn check_witness(cmd: &str, o: &Opts) -> Result<(), String> {
     if o.assertions_as_err && !matches!(cmd, "export" | "count" | "online") {
         return Err("--assertions-as-err requires export, count or online".to_owned());
     }
-    if o.only_blocked && (cmd != "export" || o.threads > 1 || o.graphs.is_some()) {
-        return Err("--only-blocked requires export, --threads 1 and no --graphs".to_owned());
+    if o.only_blocked && (cmd != "export" || o.threads > 1) {
+        return Err("--only-blocked requires export and --threads 1".to_owned());
     }
     if o.stream && (cmd != "export" || o.graphs.is_some()) {
         return Err("--stream requires export and no --graphs".to_owned());
