@@ -195,12 +195,11 @@ pub(crate) fn without_fields(t: &str, drop: &[&str]) -> Option<String> {
     Some(out)
 }
 
-/// The first line of a file, without its newline.
+/// The first line of a summary file (decompressed if it is gzip, `N2`), without its newline.
 fn first_line(path: &Path) -> Result<String, JoinError> {
-    let f = fs::File::open(path).map_err(|e| refused(format!("{}: {e}", path.display())))?;
+    let mut r = super::summary_io::open(path).map_err(|e| refused(format!("{}: {e}", path.display())))?;
     let mut line = String::new();
-    BufReader::new(f)
-        .read_line(&mut line)
+    r.read_line(&mut line)
         .map_err(|e| refused(format!("{}: {e}", path.display())))?;
     Ok(line.trim_end_matches(['\n', '\r']).to_owned())
 }

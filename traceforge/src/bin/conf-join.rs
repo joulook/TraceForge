@@ -13,6 +13,8 @@
 //! verifies the restrictions a meaningful comparison needs; a failure refuses the
 //! join (exit 2, the failed checks on stderr) unless `--no-pairing-check`.
 //! `--check-pairing` runs only that check and prints its result on stdout.
+//! Either file may be gzip-compressed: it is detected by its first two bytes and
+//! read decompressed (`N2`); a truncated or corrupt stream is refused (exit 2).
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -41,6 +43,10 @@ usage: conf-join [--merge] [--decide [--decide-budget N]] [--no-pairing-check]
   --check-pairing       run only the pairing check and print one line per failed or
                         warned check, with its contract row (C2, C3, C4, C6, C10, C13,
                         C13u, C18), then `pairing: ok` or `pairing: failed (K checks)`
+
+Either file may be gzip-compressed (as `export --out FILE.gz` writes it): a file whose first
+two bytes are the gzip magic (1f 8b) is read decompressed, whatever its name; a truncated or
+corrupt compressed file is refused.
 
 Exit codes: 0 conforms (or no verdict), 1 a violation, 2 refused input or a failed
 pairing check. --check-pairing: 0 passed, 2 failed or unreadable input.

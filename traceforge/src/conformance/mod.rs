@@ -275,6 +275,7 @@ pub(crate) mod flat;
 pub(crate) mod gated;
 pub(crate) mod export_p;
 pub(crate) mod line_spill;
+pub(crate) mod summary_io;
 pub(crate) mod interchange;
 pub(crate) mod pairing;
 pub(crate) mod shape;

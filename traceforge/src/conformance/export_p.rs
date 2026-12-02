@@ -22,7 +22,8 @@
 //!
 //! **The file** has the sequential header and the lines sorted bytewise, so its
 //! bytes do not depend on the run. It is streamed to `<path>.tmp`, each line
-//! dropped as it is written, and renamed into place.
+//! dropped as it is written, and renamed into place; gzip-compressed when the
+//! path ends in `.gz` (`N2`, `summary_io.rs`).
 
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -41,6 +42,7 @@ use crate::conformance::interchange::{
     ExportError, ExportHeader, ExportStats, ThreadNames,
 };
 use crate::conformance::measure::Shape;
+use crate::conformance::summary_io::{gz_by_name, SummaryWriter};
 use crate::exec_graph::ExecutionGraph;
 use crate::must::Must;
 use crate::parallel_verify::{verify_partitioned_rayon_with, CancelToken, PartitionHooks};
@@ -252,7 +254,8 @@ fn line_of_graph(
 
 /// The header, then the lines in the order given, each dropped as it is
 /// written, to `<path>.tmp`, renamed into place: the path holds its earlier
-/// content or the whole export, and no `.tmp` stays behind (X4).
+/// content or the whole export, and no `.tmp` stays behind (X4). A path ending in `.gz` is
+/// written gzip-compressed (`N2`, `summary_io.rs`); its decompressed bytes are the plain file's.
 pub(crate) fn write_lines<I>(path: &Path, header: &str, lines: I) -> Result<(), ExportError>
 where
     I: Iterator<Item = String>,
@@ -260,15 +263,14 @@ where
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let written = fs::File::create(&tmp)
-        .and_then(|f| {
-            let mut w = std::io::BufWriter::new(f);
+    let written = SummaryWriter::create(&tmp, gz_by_name(path))
+        .and_then(|mut w| {
             writeln!(w, "{header}")?;
             for line in lines {
                 w.write_all(line.as_bytes())?;
                 w.write_all(b"\n")?;
             }
-            w.into_inner().map_err(|e| e.into_error())?.sync_all()
+            w.finish()
         })
         .and_then(|()| fs::rename(&tmp, path));
     written.map_err(|e| {

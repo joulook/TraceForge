@@ -20,6 +20,10 @@
 //!   implementation summary with `SetIndex::covers`; the command `conf-join`
 //!   (`src/bin/conf-join.rs`) prints its [`JoinReport`].
 //!
+//! **Compression** (`N2`, `summary_io.rs`): a file written to a path ending in
+//! `.gz` is gzip-compressed, and every file read is decompressed when its first
+//! two bytes are the gzip magic; the lines are the same either way.
+//!
 //! The writer and the reader render a summary line through one function
 //! ([`render_line`]), so a file TraceForge writes is in the reader's normal form
 //! (ruling Q8). The text a user reads — the errors' `Display`, the decoded
@@ -45,6 +49,7 @@ use crate::conformance::obs::Obs;
 use crate::conformance::report::SearchEnd;
 use crate::conformance::sig::Sig;
 use crate::conformance::stateful;
+use crate::conformance::summary_io;
 use crate::exec_graph::ExecutionGraph;
 use crate::msg::Val;
 use crate::must::MustState;
@@ -795,6 +800,9 @@ pub(crate) struct ExportSeams {
     /// Sleep this long inside the export phase (encode + write).
     #[cfg(test)]
     pub(crate) export_delay: Option<std::time::Duration>,
+    /// `--stream`: the spill's chunk size in bytes (default `line_spill::CHUNK_BYTES`).
+    #[cfg(test)]
+    pub(crate) chunk_bytes: Option<usize>,
 }
 
 /// `B`'s test seams for [`conf_join_with`] (MEAS-2); inert outside tests.
@@ -916,14 +924,15 @@ pub(crate) fn line_of(
 
 /// X4: the text goes to `<path>.tmp`, which is renamed into place, so the path
 /// holds its earlier content or the whole export, and no `.tmp` stays behind.
+/// A path ending in `.gz` is written gzip-compressed (`N2`, `summary_io.rs`).
 pub(crate) fn write_replacing(path: &Path, text: &str) -> Result<(), ExportError> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let written = fs::File::create(&tmp)
+    let written = summary_io::SummaryWriter::create(&tmp, summary_io::gz_by_name(path))
         .and_then(|mut f| {
             f.write_all(text.as_bytes())?;
-            f.sync_all()
+            f.finish()
         })
         .and_then(|()| fs::rename(&tmp, path));
     written.map_err(|e| {
@@ -1061,8 +1070,12 @@ where
     // `--stream`: the spill, and the first encoding error met (reported after the run, before
     // the payload refusals, as the in-memory export's encoding errors are).
     let spill = Rc::new(RefCell::new(if stream {
+        #[cfg(test)]
+        let chunk_bytes = seams.chunk_bytes.unwrap_or(super::line_spill::CHUNK_BYTES);
+        #[cfg(not(test))]
+        let chunk_bytes = super::line_spill::CHUNK_BYTES;
         Some(
-            super::line_spill::LineSpill::new(path, super::line_spill::CHUNK_BYTES)
+            super::line_spill::LineSpill::new(path, chunk_bytes)
                 .map_err(|e| ExportError::Io(format!("{}: {e}", path.display())))?,
         )
     } else {
@@ -2207,7 +2220,7 @@ pub(crate) fn read_lines<R: std::io::BufRead>(
 /// whole file: a read error anywhere wins over invalid UTF-8 anywhere, which
 /// wins over every line's own refusal. `R` is the file's reader (tests inject
 /// one).
-pub(crate) struct FileLines<R = std::io::BufReader<fs::File>> {
+pub(crate) struct FileLines<R = summary_io::SummaryReader> {
     reader: R,
     buf: Vec<u8>,
 }
@@ -2219,9 +2232,9 @@ enum LineError {
 }
 
 impl FileLines {
+    /// The file at `path`, decompressed if it is gzip (`N2`, `summary_io::open`).
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        let f = fs::File::open(path).map_err(|e| e.to_string())?;
-        Ok(Self::from_reader(std::io::BufReader::new(f)))
+        Ok(Self::from_reader(summary_io::open(path).map_err(|e| e.to_string())?))
     }
 }
 
@@ -2520,7 +2533,7 @@ fn conf_join_inner(
 struct SortedReader {
     path: PathBuf,
     names: Vec<String>,
-    lines: std::io::Lines<std::io::BufReader<fs::File>>,
+    lines: std::io::Lines<summary_io::SummaryReader>,
     /// The number of the last line handed out (the header is line 1).
     number: usize,
     last_key: Option<String>,
@@ -2537,8 +2550,7 @@ impl SortedReader {
                 None => format!("{}: {what}", path.display()),
             })
         };
-        let f = fs::File::open(path).map_err(|e| at(None, e.to_string()))?;
-        let mut lines = std::io::BufReader::new(f).lines();
+        let mut lines = summary_io::open(path).map_err(|e| at(None, e.to_string()))?.lines();
         let first = match lines.next() {
             Some(Ok(l)) => l,
             Some(Err(e)) => return Err(at(Some(1), e.to_string())),

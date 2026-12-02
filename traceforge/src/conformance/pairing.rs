@@ -51,8 +51,7 @@
 //! is refused here as in the join.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::Path;
 
 use serde_json::Value;
@@ -326,8 +325,8 @@ fn read_side(
             None => format!("{}: {what}", path.display()),
         })
     };
-    let file = fs::File::open(path).map_err(|e| at(None, e.to_string()))?;
-    let mut lines = BufReader::new(file).lines();
+    // `N2`: a gzip file is read decompressed (detected by its first bytes).
+    let mut lines = super::summary_io::open(path).map_err(|e| at(None, e.to_string()))?.lines();
     let first = match lines.next() {
         Some(l) => l.map_err(|e| at(None, e.to_string()))?,
         None => return Err(at(None, "the file is empty".into())),

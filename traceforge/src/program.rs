@@ -8,6 +8,10 @@
 //! options and exit codes by `<bin> --help` (the `HELP` text, which also marks
 //! the experimental engines and options).
 //!
+//! A summary file written to a path ending in `.gz` (`export --out`, `online --out`) is
+//! gzip-compressed, and every summary file read is decompressed when it starts with the gzip
+//! magic bytes (`N2`, [`crate::conformance::summary_io`]).
+//!
 //! `ARGS` are everything after the options (or after `--`), passed verbatim to
 //! the program's entry points: a program's size and variant reach it only this
 //! way. `count` prints `execs=<c> blocked=<b>`; `export` writes the summary file
@@ -172,6 +176,10 @@ Stable subcommands:
          [--model M] [--seed N] [-- ARGS]
       Write the side's summary file; with --graphs, also its witness graph store
       (one graph per summary line; --graphs-limit N keeps the first N).
+      A FILE ending in .gz (here and in online's --out) is written gzip-compressed (level 6);
+      decompressed, it is byte for byte the plain file. Every reader of summary files
+      (online --spec, conf-join) detects gzip by its first two bytes, so plain and
+      compressed files, TraceForge's or JMC's, can be mixed.
       --only-blocked (sequential, without --graphs): only the blocked executions' lines;
       the others are counted, not summarised; the header says `enumeration: bounded`.
       --stream (without --graphs; also in parallel): the lines go to disk as they are produced
@@ -803,7 +811,7 @@ fn run_named_roles(
                 // `--graphs-limit 0` (checked above): the identity line, with the export's header.
                 let report = match (&r, &store) {
                     (Ok(_), Some(st)) => Some(
-                        std::fs::read_to_string(&out)
+                        crate::conformance::summary_io::read_to_string(Path::new(&out))
                             .map_err(|e| format!("graphs: {out}: {e}"))
                             .and_then(|t| {
                                 let h = t.lines().next().unwrap_or_default().to_owned();
@@ -1071,7 +1079,7 @@ fn run_named_roles(
                     // `--graphs`: the store, once the --out file is written, from that file's
                     // header (without the online fields) and lines.
                     if let (Some(st), Some((out, _))) = (&store_opts, &r.out_written) {
-                        let report = std::fs::read_to_string(out)
+                        let report = crate::conformance::summary_io::read_to_string(Path::new(out))
                             .map_err(|e| format!("graphs: {out}: {e}"))
                             .and_then(|t| {
                                 let mut ls = t.lines();

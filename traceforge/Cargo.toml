@@ -35,6 +35,8 @@ indexmap = "2.12"
 z3 = { version = "0.19", optional = true }
 tokio ={ version = "1.50", features = ["full"] }
 rayon = "1.7"
+# N2 (compact export): gzip summary files, pure-Rust miniz_oxide backend (the default).
+flate2 = "1"
 
 [dev-dependencies]
 serial_test = "3.4.0"

@@ -14,7 +14,41 @@
 //! written to a chunk file in a directory beside the output (`<out>.chunks`);
 //! at the end the chunks are merged, at most [`FAN_IN`] at a time (intermediate
 //! passes when there are more), into the file, so it has the sequential
-//! export's header and its lines in byte order, as before. The directory is
+//! export's header and its lines in byte order, as before; the file is
+//! gzip-compressed when its path ends in `.gz` (`N2`, `summary_io.rs`).
+//!
+//! **Compressed chunks (`N2`, option A).** When the output's path ends in `.gz`,
+//! every chunk (the first-level chunks and the intermediate merge passes' files)
+//! is written gzip-compressed too, at [`CHUNK_GZIP_LEVEL`] (fast: the chunks are
+//! read back and re-encoded, so their level never reaches the output's bytes);
+//! a plain output keeps plain chunks, as before. [`CHUNK_BYTES`] counts the
+//! uncompressed bytes buffered in memory either way. Chunks are read back through
+//! `summary_io::open`, so a truncated or corrupt compressed chunk is a read
+//! error, never a shorter merge. The merge also refuses a chunk whose kind (gzip
+//! or plain, by its first bytes) is not the spill's, and an empty chunk in either
+//! mode (a chunk is never written empty), so a chunk emptied or replaced before
+//! the merge is an error too.
+//!
+//! **Chunk lengths.** Each chunk's line count and uncompressed byte count are
+//! recorded when it is written (an intermediate file's are its group's sums: the
+//! lines are distinct, so a merge drops none), and the merge checks every chunk's
+//! counts once it is drained, before the output is renamed into place. So a chunk
+//! cut at a line boundary, or one with lines added, is an error, never a shorter
+//! or longer output. Not detected: a plain chunk's bytes altered in place without
+//! changing its length (a compressed chunk's are, by its CRC-32), and in either
+//! mode a chunk rewritten whole, validly encoded and sorted, with the same line
+//! and byte counts. The checks guard against loss and truncation, not tampering.
+//!
+//! **Disk.** At any moment the spill holds every chunk not yet removed (during
+//! an intermediate pass: the groups not yet merged, the replacements already
+//! written, the current group's inputs and its growing replacement) plus the
+//! growing `<out>.tmp`, and an existing output file stays until the final rename.
+//! A replacement holds exactly its group's lines and its inputs are removed once
+//! it is written, so during a pass the chunks take about one level's size plus
+//! the current group's replacement; during the final merge, the last level plus
+//! the growing output. The peak is about the chunks' total size plus the larger
+//! of one group and the output, plus any existing output: for a `.gz` output, in
+//! level-[`CHUNK_GZIP_LEVEL`] and level-6 compressed bytes. The directory is
 //! removed, best-effort (a removal error is ignored), when the spill is
 //! dropped: after the merge, and on every failure. It can stay behind when
 //! removing it is not permitted, e.g. if the output's parent became read-only.
@@ -24,14 +58,22 @@ use std::collections::hash_map::{DefaultHasher, Entry};
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+use flate2::write::GzEncoder;
+use flate2::{Compression, GzBuilder};
+
+use super::summary_io::{self, gz_by_name, SummaryReader, SummaryWriter};
 
 /// Bytes of new lines buffered before a chunk is sorted and written.
 pub(crate) const CHUNK_BYTES: usize = 256 << 20;
 
 /// Chunk files merged at once (the open-file bound of the merge).
 pub(crate) const FAN_IN: usize = 64;
+
+/// The gzip level of a compressed chunk (only the speed and the chunks' size depend on it).
+pub(crate) const CHUNK_GZIP_LEVEL: u32 = 1;
 
 /// A line's 128-bit hash.
 fn line_hash(line: &str) -> u128 {
@@ -59,8 +101,10 @@ pub(crate) struct LineSpill {
     buf: Vec<String>,
     bytes: usize,
     chunk_bytes: usize,
-    chunks: Vec<PathBuf>,
+    chunks: Vec<Chunk>,
     fan_in: usize,
+    /// Chunks are gzip-compressed: the output's path ends in `.gz`.
+    gz: bool,
     /// Test-only: the most bytes buffered before a flush, and the chunks written.
     #[cfg(test)]
     pub(crate) peak_bytes: usize,
@@ -69,8 +113,9 @@ pub(crate) struct LineSpill {
 }
 
 impl LineSpill {
-    /// A spill whose chunks go to `<out>.chunks` (created empty).
+    /// A spill whose chunks go to `<out>.chunks` (created empty), compressed when `out` ends in `.gz`.
     pub(crate) fn new(out: &Path, chunk_bytes: usize) -> std::io::Result<Self> {
+        let gz = gz_by_name(out);
         let mut d = out.as_os_str().to_owned();
         d.push(".chunks");
         let dir = PathBuf::from(d);
@@ -85,6 +130,7 @@ impl LineSpill {
             chunk_bytes,
             chunks: Vec::new(),
             fan_in: FAN_IN,
+            gz,
             #[cfg(test)]
             peak_bytes: 0,
             #[cfg(test)]
@@ -129,14 +175,17 @@ impl LineSpill {
         }
         self.buf.sort_unstable();
         let p = self.dir.join(format!("{:06}", self.chunks.len()));
-        let mut w = BufWriter::new(fs::File::create(&p)?);
+        let mut w = ChunkWriter::create(&p, self.gz)?;
+        let (mut lines, mut bytes) = (0usize, 0u64);
         for l in self.buf.drain(..) {
             w.write_all(l.as_bytes())?;
             w.write_all(b"\n")?;
+            lines += 1;
+            bytes += l.len() as u64 + 1;
         }
-        w.into_inner().map_err(|e| e.into_error())?;
+        w.finish()?;
         self.bytes = 0;
-        self.chunks.push(p);
+        self.chunks.push(Chunk { path: p, lines, bytes });
         #[cfg(test)]
         {
             self.chunks_written += 1;
@@ -145,7 +194,8 @@ impl LineSpill {
     }
 
     /// Writes `header` and every distinct line in byte order to `path` (through
-    /// `<path>.tmp`, renamed into place). Returns the number of lines written.
+    /// `<path>.tmp`, renamed into place; gzip when `path` ends in `.gz`). Returns
+    /// the number of lines written.
     /// The chunk directory is removed when the spill is dropped, here or on any
     /// earlier failure.
     pub(crate) fn finish(mut self, path: &Path, header: &str) -> Result<usize, String> {
@@ -162,14 +212,15 @@ impl LineSpill {
             let mut next = Vec::with_capacity(level.len().div_ceil(self.fan_in));
             for (g, group) in level.chunks(self.fan_in).enumerate() {
                 let p = self.dir.join(format!("m{pass:03}-{g:06}"));
-                let f = fs::File::create(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                let mut w = BufWriter::new(f);
-                merge_files(group, &mut w)?;
-                w.into_inner().map_err(|e| format!("{}: {}", p.display(), e.into_error()))?;
+                let mut w = ChunkWriter::create(&p, self.gz).map_err(|e| format!("{}: {e}", p.display()))?;
+                merge_files(group, self.gz, &mut w)?;
+                w.finish().map_err(|e| format!("{}: {e}", p.display()))?;
                 for c in group {
-                    let _ = fs::remove_file(c);
+                    let _ = fs::remove_file(&c.path);
                 }
-                next.push(p);
+                let lines = group.iter().map(|c| c.lines).sum();
+                let bytes = group.iter().map(|c| c.bytes).sum();
+                next.push(Chunk { path: p, lines, bytes });
             }
             level = next;
             pass += 1;
@@ -179,10 +230,10 @@ impl LineSpill {
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         let written = (|| -> Result<usize, String> {
-            let mut w = BufWriter::new(fs::File::create(&tmp).map_err(|e| e.to_string())?);
+            let mut w = SummaryWriter::create(&tmp, gz_by_name(path)).map_err(|e| e.to_string())?;
             writeln!(w, "{header}").map_err(|e| e.to_string())?;
-            let n = merge_files(&self.chunks, &mut w)?;
-            w.into_inner().map_err(|e| e.into_error().to_string())?.sync_all().map_err(|e| e.to_string())?;
+            let n = merge_files(&self.chunks, self.gz, &mut w)?;
+            w.finish().map_err(|e| e.to_string())?;
             fs::rename(&tmp, path).map_err(|e| e.to_string())?;
             Ok(n)
         })();
@@ -193,16 +244,38 @@ impl LineSpill {
     }
 }
 
-/// The k-way merge of the sorted files `srcs` into `w`, one line and `\n` each; the number of lines.
-fn merge_files<W: Write>(srcs: &[PathBuf], w: &mut W) -> Result<usize, String> {
+/// A chunk file and the counts recorded when it was written (uncompressed bytes, `\n` included).
+struct Chunk {
+    path: PathBuf,
+    lines: usize,
+    bytes: u64,
+}
+
+/// The k-way merge of the sorted chunk files `srcs` (gzip when `gz`) into `w`, one line and `\n`
+/// each; the number of lines. An empty chunk, one of the other kind, or one whose line or byte
+/// count is not the recorded one, is refused.
+fn merge_files<W: Write>(srcs: &[Chunk], gz: bool, w: &mut W) -> Result<usize, String> {
     let mut readers = Vec::with_capacity(srcs.len());
-    for c in srcs {
-        readers.push(ChunkLines(BufReader::new(fs::File::open(c).map_err(|e| format!("{}: {e}", c.display()))?)));
+    for Chunk { path: c, .. } in srcs {
+        let r = summary_io::open(c).map_err(|e| format!("{}: {e}", c.display()))?;
+        let is_gz = matches!(r.get_ref(), summary_io::SummarySource::Gz(_));
+        if is_gz != gz {
+            return Err(format!(
+                "{}: a {} chunk in a {} spill (a truncated or replaced chunk)",
+                c.display(),
+                if is_gz { "gzip" } else { "plain" },
+                if gz { "gzip" } else { "plain" }
+            ));
+        }
+        if fs::metadata(c).map_err(|e| format!("{}: {e}", c.display()))?.len() == 0 {
+            return Err(format!("{}: an empty chunk (truncated or emptied: none is written empty)", c.display()));
+        }
+        readers.push(ChunkLines { r, lines: 0, bytes: 0 });
     }
     let mut heap = BinaryHeap::new();
     for (i, r) in readers.iter_mut().enumerate() {
         if let Some(l) = r.next() {
-            heap.push(Reverse((l.map_err(|e| format!("{}: {e}", srcs[i].display()))?, i)));
+            heap.push(Reverse((l.map_err(|e| format!("{}: {e}", srcs[i].path.display()))?, i)));
         }
     }
     let mut n = 0usize;
@@ -210,24 +283,42 @@ fn merge_files<W: Write>(srcs: &[PathBuf], w: &mut W) -> Result<usize, String> {
         w.write_all(l.as_bytes()).and_then(|()| w.write_all(b"\n")).map_err(|e| e.to_string())?;
         n += 1;
         if let Some(next) = readers[i].next() {
-            heap.push(Reverse((next.map_err(|e| format!("{}: {e}", srcs[i].display()))?, i)));
+            heap.push(Reverse((next.map_err(|e| format!("{}: {e}", srcs[i].path.display()))?, i)));
+        }
+    }
+    for (c, r) in srcs.iter().zip(&readers) {
+        if (r.lines, r.bytes) != (c.lines, c.bytes) {
+            return Err(format!(
+                "{}: {} lines, {} bytes read; {} lines, {} bytes written (a truncated or altered chunk)",
+                c.path.display(),
+                r.lines,
+                r.bytes,
+                c.lines,
+                c.bytes
+            ));
         }
     }
     Ok(n)
 }
 
 /// A chunk's lines with exactly the final `\n` removed (`BufRead::lines` would also drop a `\r`);
-/// a last line without its `\n` is an error.
-struct ChunkLines(BufReader<fs::File>);
+/// a last line without its `\n` is an error. Counts the lines and bytes read.
+struct ChunkLines {
+    r: SummaryReader,
+    lines: usize,
+    bytes: u64,
+}
 
 impl Iterator for ChunkLines {
     type Item = std::io::Result<String>;
     fn next(&mut self) -> Option<Self::Item> {
         let mut l = String::new();
-        match self.0.read_line(&mut l) {
+        match self.r.read_line(&mut l) {
             Ok(0) => None,
             // Every chunk line was written with its `\n`; a last line without one is a damaged chunk.
-            Ok(_) if l.ends_with('\n') => {
+            Ok(k) if l.ends_with('\n') => {
+                self.lines += 1;
+                self.bytes += k as u64;
                 l.pop();
                 Some(Ok(l))
             }
@@ -236,6 +327,47 @@ impl Iterator for ChunkLines {
                 "a chunk line without its newline (a truncated chunk)",
             ))),
             Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// A chunk file being written: plain, or gzip at [`CHUNK_GZIP_LEVEL`] (header with mtime 0).
+enum ChunkWriter {
+    Plain(BufWriter<fs::File>),
+    Gz(BufWriter<GzEncoder<fs::File>>),
+}
+
+impl ChunkWriter {
+    fn create(p: &Path, gz: bool) -> std::io::Result<Self> {
+        let f = fs::File::create(p)?;
+        Ok(if gz {
+            ChunkWriter::Gz(BufWriter::new(GzBuilder::new().mtime(0).write(f, Compression::new(CHUNK_GZIP_LEVEL))))
+        } else {
+            ChunkWriter::Plain(BufWriter::new(f))
+        })
+    }
+
+    /// Flushes everything, the gzip trailer included (not synced: chunks are scratch files).
+    fn finish(self) -> std::io::Result<()> {
+        match self {
+            ChunkWriter::Plain(w) => w.into_inner().map_err(|e| e.into_error()).map(drop),
+            ChunkWriter::Gz(w) => w.into_inner().map_err(|e| e.into_error())?.finish().map(drop),
+        }
+    }
+}
+
+impl Write for ChunkWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ChunkWriter::Plain(w) => w.write(buf),
+            ChunkWriter::Gz(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ChunkWriter::Plain(w) => w.flush(),
+            ChunkWriter::Gz(w) => w.flush(),
         }
     }
 }

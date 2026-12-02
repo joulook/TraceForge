@@ -449,7 +449,7 @@ fn chunk_read_failure_missing_chunk() {
         let out = d.join("o");
         fs::write(&out, OLD).unwrap();
         let (sp, _) = spill_with(&out, 50, 5, fan_in, 9);
-        fs::remove_file(&sp.chunks[3]).unwrap();
+        fs::remove_file(&sp.chunks[3].path).unwrap();
         assert!(sp.finish(&out, "H").is_err(), "fan_in {fan_in}");
         untouched(&out, false);
     }
@@ -462,7 +462,7 @@ fn chunk_read_failure_invalid_utf8() {
         let out = d.join("o");
         fs::write(&out, OLD).unwrap();
         let (sp, _) = spill_with(&out, 50, 5, fan_in, 10);
-        fs::write(&sp.chunks[7], b"{\"l\":\xff\xfe}\n").unwrap();
+        fs::write(&sp.chunks[7].path, b"{\"l\":\xff\xfe}\n").unwrap();
         let r = sp.finish(&out, "H");
         assert!(r.is_err(), "fan_in {fan_in}: {r:?}");
         untouched(&out, false);
@@ -543,7 +543,7 @@ fn chunk_read_failure_truncated_chunk() {
             fs::write(&out, OLD).unwrap();
             let (sp, _) = spill_with(&out, 50, 5, fan_in, 13);
             assert_eq!(sp.chunks.len(), 10);
-            let c = &sp.chunks[victim];
+            let c = &sp.chunks[victim].path;
             let mut bytes = fs::read(c).unwrap();
             assert_eq!(bytes.pop(), Some(b'\n'));
             fs::write(c, &bytes).unwrap();
