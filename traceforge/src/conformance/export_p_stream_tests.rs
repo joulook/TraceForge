@@ -467,7 +467,7 @@ fn panic_through_the_run_then_a_good_run_same_out() {
     }
 }
 
-// =========================================================================
+// ==================================================================
 // N2 option A: compressed spill chunks (line_spill.rs module doc)
 // =========================================================================
 //
@@ -1215,3 +1215,7 @@ mod gz_chunks {
 
     const CHUNK_BYTES_BIG: usize = 1 << 20;
 }
+
+/// The export progress line's tests: declared here, in a test file.
+#[path = "export_progress_tests.rs"]
+mod export_progress_tests;

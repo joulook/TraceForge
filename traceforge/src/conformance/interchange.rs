@@ -1103,6 +1103,46 @@ pub(crate) fn assert_threads(g: &ExecutionGraph) -> (bool, bool) {
     (other, in_main)
 }
 
+/// Completions between two export progress lines.
+pub(crate) const EXPORT_PROGRESS_EVERY: usize = 1_000_000;
+
+/// The export progress interval for the engine's progress setting: none (0) when progress is
+/// off (`usize::MAX`), [`EXPORT_PROGRESS_EVERY`] at the default (0), else every `n`.
+pub(crate) fn export_progress_interval(progress_report: usize) -> usize {
+    match progress_report {
+        usize::MAX => 0,
+        0 => EXPORT_PROGRESS_EVERY,
+        n => n,
+    }
+}
+
+/// Every `every` completions (the engine's progress interval when one is set,
+/// else [`EXPORT_PROGRESS_EVERY`]; none when progress is off), the sequential export prints
+/// to stderr how many distinct lines it holds so far, so the file's (and, with `--stream`, the
+/// chunks') size can be projected while it runs. `--stream`: the spill's distinct lines plus the
+/// lines deferred to the end (they read a thread's name), and the spilled lines' bytes
+/// (uncompressed, newline included; the deferred lines' bytes are not known before the end).
+/// In memory: the index's summaries (lines are rendered at the end; no byte count).
+fn export_progress(
+    every: usize,
+    completions: usize,
+    index: &SetIndex,
+    spill: Option<&super::line_spill::LineSpill>,
+    line_bytes: u64,
+) {
+    if every == 0 || completions == 0 || !completions.is_multiple_of(every) {
+        return;
+    }
+    match spill {
+        Some(sp) => eprintln!(
+            "export: {completions} completions, {} distinct lines ({} deferred), {line_bytes} line bytes spilled",
+            sp.lines() + index.len(),
+            index.len()
+        ),
+        None => eprintln!("export: {completions} completions, {} distinct summaries", index.len()),
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn export_inner<P>(
     cc: &ConfConfig,
@@ -1161,12 +1201,18 @@ where
     let path_text = path.display().to_string();
     // B9: (executions with a failed assertion outside main only, executions with one in main).
     let asserts = Rc::new(std::cell::Cell::new((0usize, 0usize)));
+
+    // The streamed lines' bytes so far, for the progress line.
+    let line_bytes = Rc::new(std::cell::Cell::new(0u64));
+    let progress_every = export_progress_interval(cc.config.progress_report);
     let sink: CompletionSink = {
         let refusal = Rc::clone(&refusal);
         let payload_refusal = Rc::clone(&payload_refusal);
         let spill = Rc::clone(&spill);
         let stream_refusal = Rc::clone(&stream_refusal);
         let asserts = Rc::clone(&asserts);
+
+        let line_bytes = Rc::clone(&line_bytes);
         let state = Rc::clone(&state);
         let probe = Rc::clone(&probe);
         let audit = cc.config.graph_audit.clone();
@@ -1189,7 +1235,10 @@ where
             }
             if only_blocked && !blocked {
                 // Counted as a completion, never summarised, indexed or stored.
-                state.borrow_mut().2 += 1;
+                let mut st = state.borrow_mut();
+                st.2 += 1;
+                export_progress(progress_every, st.2, &st.0, spill.borrow().as_ref(), line_bytes.get());
+                drop(st);
                 let mut pr = probe.borrow_mut();
                 pr.1 += 1;
                 pr.3.add_graph_counts(events, messages);
@@ -1215,7 +1264,10 @@ where
                         Ok(line) => {
                             let len = line.len();
                             match sp.add(line.clone(), s.hash) {
-                                Ok(super::line_spill::Added::New) => probe.borrow_mut().3.add_summary_bytes(len),
+                                Ok(super::line_spill::Added::New) => {
+                                    line_bytes.set(line_bytes.get() + len as u64 + 1);
+                                    probe.borrow_mut().3.add_summary_bytes(len)
+                                }
                                 Ok(super::line_spill::Added::Seen) => {}
                                 Ok(super::line_spill::Added::Collision) => {
                                     stream_refusal.borrow_mut().get_or_insert(ExportError::Collision { line });
@@ -1239,6 +1291,7 @@ where
                 new
             };
             st.2 += 1;
+            export_progress(progress_every, st.2, &st.0, spill.borrow().as_ref(), line_bytes.get());
             // `--graphs`: the first execution of a new line, while the limit allows. Its time is
             // the store's, kept out of the summarise phase here and out of exploration below.
             let mut graph_time = Duration::ZERO;
