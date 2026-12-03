@@ -84,11 +84,11 @@ fn cc(threads: usize, flush: usize) -> ConfConfig {
 }
 
 fn seams(chunk: Option<usize>, fail_at: Option<usize>, cancel_at: Option<usize>) -> ExportPSeams {
-    let mut s = ExportPSeams::default();
-    s.chunk_bytes = chunk;
-    s.spill_fail_at = fail_at;
-    s.cancel_at = cancel_at;
-    s
+    ExportPSeams {
+        chunk_bytes: chunk,
+        spill_fail_at: fail_at,
+        cancel_at,
+    }
 }
 
 fn stream_run<P>(
@@ -679,7 +679,7 @@ mod gz_chunks {
                         "truncate-to-10" => b.truncate(10),
                         "truncate-to-2" => b.truncate(2),
                         "truncate-to-1" => b.truncate(1),
-                        "truncate-to-0" => b.truncate(0),
+                        "truncate-to-0" => b.clear(),
                         "drop-trailer" => b.truncate(n - 8),
                         "flip-crc" => b[n - 8] ^= 1,
                         "flip-mid" => b[n / 2] ^= 0xff,
@@ -691,13 +691,12 @@ mod gz_chunks {
                         .ok()
                         .filter(|b| b != b"OLD\n")
                         .map(|b| gunzip(&b).len());
-                    if r.is_ok() {
-                        failures.push(format!(
+                    match &r {
+                        Ok(_) => failures.push(format!(
                             "{what}: accepted ({:?} lines; output {:?} bytes)",
                             r, shorter
-                        ));
-                    } else {
-                        println!("{what}: {}", r.unwrap_err());
+                        )),
+                        Err(e) => println!("{what}: {e}"),
                     }
                     if std::fs::read(&out).unwrap() != b"OLD\n" {
                         failures.push(format!("{what}: the existing output changed"));
@@ -890,8 +889,10 @@ mod gz_chunks {
                 .unwrap()
         };
         let run = |out: &Path, stream: bool, chunk: Option<usize>| {
-            let mut s = ExportSeams::default();
-            s.chunk_bytes = chunk;
+            let s = ExportSeams {
+                chunk_bytes: chunk,
+                ..Default::default()
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let h = sampler(with_suffix(out, ".chunks"), Arc::clone(&stop));
             export_with_store(
@@ -1166,8 +1167,10 @@ mod gz_chunks {
                 .unwrap()
         };
         let run = |out: &Path, stream: bool| {
-            let mut s = ExportSeams::default();
-            s.chunk_bytes = Some(1);
+            let s = ExportSeams {
+                chunk_bytes: Some(1),
+                ..Default::default()
+            };
             export_with_store(&scc, || bits(3), &header("ps"), out, s, None, true, stream)
                 .0
                 .unwrap_or_else(|e| panic!("{}: {e}", out.display()));

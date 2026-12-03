@@ -67,9 +67,12 @@ fn names(pairs: &[(u32, ThreadName)]) -> ThreadNames {
 
 // ------------------------------------------------------------------ item 1 --
 
+/// An encoding to run and its expected text (empty: compared with the uncached encoding only).
+type Case = (Box<dyn Fn() -> Result<String, String>>, &'static str);
+
 #[test]
 fn hit_equals_miss_for_plain_values() {
-    let cases: Vec<(Box<dyn Fn() -> Result<String, String>>, &str)> = vec![
+    let cases: Vec<Case> = vec![
         (
             Box::new(move || enc(Mk(900_001, 7), &ThreadNames::new())),
             "{\"t\":\"Mk\",\"f\":[900001,7]}",

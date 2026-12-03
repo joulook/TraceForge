@@ -108,7 +108,11 @@ fn run(chunk: usize, n: usize, seed: u64) {
         let line = pool[(rng.next() as usize) % pool.len()].clone();
         // The shape a line first gets is fixed per line; one add in eight uses another.
         let base = (line.len() as u128) << 64 | 7;
-        let shape = if rng.next() % 8 == 0 { base + 1 } else { base };
+        let shape = if rng.next().is_multiple_of(8) {
+            base + 1
+        } else {
+            base
+        };
         let want = match model.get(&line) {
             None => {
                 model.insert(line.clone(), shape);
