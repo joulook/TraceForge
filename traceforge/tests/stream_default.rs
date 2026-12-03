@@ -621,7 +621,8 @@ fn files(names: &'static [&'static str]) -> impl Fn(&Path, &Path) {
 
 #[test]
 fn stale_directory_rules() {
-    let accepted: Vec<(&str, Box<dyn Fn(&Path, &Path)>)> = vec![
+    type Case = (&'static str, Box<dyn Fn(&Path, &Path)>);
+    let accepted: Vec<Case> = vec![
         ("empty dir", Box::new(files(&[]))),
         ("one chunk", Box::new(files(&["000000"]))),
         (
@@ -649,7 +650,7 @@ fn stale_directory_rules() {
             }),
         ),
     ];
-    let refused: Vec<(&str, Box<dyn Fn(&Path, &Path)>)> = vec![
+    let refused: Vec<Case> = vec![
         ("5 digits", Box::new(files(&["00000"]))),
         ("7 digits", Box::new(files(&["0000000"]))),
         ("letters", Box::new(files(&["abcdef"]))),

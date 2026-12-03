@@ -176,7 +176,7 @@ fn decide_paths_agree_including_missing_bucket_and_signature() {
     ];
     for (spec, imp, class, k) in cases {
         let a = stdout(
-            &f.run(false, &["--decide"], &spec, &[imp.clone()]),
+            &f.run(false, &["--decide"], &spec, std::slice::from_ref(&imp)),
             1,
             false,
         );
@@ -499,12 +499,22 @@ fn decide_unused_large_counts_are_not_refused_in_both_modes() {
     let large = long_row(65536, 65536);
     for merge in [false, true] {
         stdout(
-            &f.run(merge, &[], &[large.clone()], &[large.clone()]),
+            &f.run(
+                merge,
+                &[],
+                std::slice::from_ref(&large),
+                std::slice::from_ref(&large),
+            ),
             0,
             merge,
         );
         let text = stdout(
-            &f.run(merge, &["--decide"], &[large.clone()], &[large.clone()]),
+            &f.run(
+                merge,
+                &["--decide"],
+                std::slice::from_ref(&large),
+                std::slice::from_ref(&large),
+            ),
             0,
             merge,
         );

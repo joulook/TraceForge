@@ -231,7 +231,7 @@ fn child_entry() {
         ["late"] => {
             let mut t = run_export("Op", &out.with_extension("jsonl"));
             for k in 0..2 {
-                let r = std::panic::catch_unwind(|| register_value_hash::<AllEq>());
+                let r = std::panic::catch_unwind(register_value_hash::<AllEq>);
                 match r {
                     Ok(()) => t.push_str(&format!("\nlate{k}=ok")),
                     Err(e) => t.push_str(&format!("\nlate{k}=panic:{}", panic_text(e))),
@@ -515,8 +515,8 @@ fn race_child(spacing_us: u64) -> String {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     let go = Arc::new(AtomicBool::new(false));
-    let outcomes: Arc<Mutex<Vec<Option<Result<(), String>>>>> =
-        Arc::new(Mutex::new(vec![None; TAGS.len()]));
+    type Outcomes = Arc<Mutex<Vec<Option<Result<(), String>>>>>;
+    let outcomes: Outcomes = Arc::new(Mutex::new(vec![None; TAGS.len()]));
     let registrars: Vec<_> = (0..REGISTRARS)
         .map(|t| {
             let (go, outcomes) = (go.clone(), outcomes.clone());
