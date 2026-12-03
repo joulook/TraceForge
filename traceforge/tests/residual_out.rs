@@ -1004,7 +1004,8 @@ fn dangling_links_into_an_absent_witness_dir_are_refused() {
     use std::os::unix::fs::symlink;
     let f = files();
     let (s, i) = (p(&f.spec), p(&f.three));
-    let cases: Vec<(&str, Box<dyn Fn(&Path)>, &str)> = vec![
+    type Case = (&'static str, Box<dyn Fn(&Path)>, &'static str);
+    let cases: Vec<Case> = vec![
         (
             "alias -> w (relative)",
             Box::new(|b: &Path| symlink("w", b.join("alias")).unwrap()),

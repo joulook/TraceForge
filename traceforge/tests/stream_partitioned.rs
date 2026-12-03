@@ -251,25 +251,6 @@ fn no_leftovers(out: &Path) {
     assert!(!chunks.exists(), "{} left behind", chunks.display());
 }
 
-/// The in-memory export and the `--stream` export with `flags`: (memory, stream, stream out).
-fn pair(side: &str, flags: &[&str], variant: &str) -> (Ex, Ex, PathBuf) {
-    let d = scratch();
-    let (mp, sp) = (d.join("mem.jsonl"), d.join("stream.jsonl"));
-    let mem = export_to(&mp, side, flags, variant);
-    let mut f = flags.to_vec();
-    f.push("--stream");
-    let st = export_to(&sp, side, &f, variant);
-    // Cleanup is item 2's, asserted in the `failure_cleanup_*` tests and on success here.
-    assert!(
-        !with_suffix(&sp, ".tmp").exists(),
-        "{variant}: .tmp left behind"
-    );
-    if st.code == 0 {
-        no_leftovers(&sp);
-    }
-    (mem, st, sp)
-}
-
 fn meas(text: &str, key: &str) -> String {
     let block = text
         .split("--- measurements\n")
