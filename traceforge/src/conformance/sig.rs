@@ -292,6 +292,25 @@ pub(crate) fn with_test_key(key: fn(&Sig) -> u64, run: impl FnOnce()) {
     run();
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RENDERING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `run` with the rendering value key on or off on this thread only
+/// (unit tests share one process, so they cannot use the process switch).
+#[cfg(test)]
+pub(crate) fn with_rendering_key(on: bool, run: impl FnOnce()) {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RENDERING.with(|r| r.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_RENDERING.with(|r| r.replace(Some(on))));
+    run();
+}
+
 // The fixed EI-0.2 set: i8–i128, u8–u128, isize, usize, bool, char, String,
 // and Option<T>, Vec<T>, (T, U), (T, U, V) of those scalars, without nesting,
 // and DecVal (a file's decoded value; its Hash is its string's, as its ==).
@@ -310,6 +329,11 @@ type HasherSet = HashMap<std::any::TypeId, ValueHash>;
 pub(crate) struct Registry {
     hashers: std::sync::OnceLock<HasherSet>,
     registered: std::sync::Mutex<Vec<(std::any::TypeId, ValueHash)>>,
+    /// `value_key_by_rendering` was called (set under the
+    /// `registered` lock, read when the set is built).
+    rendering: std::sync::atomic::AtomicBool,
+    /// The switch as fixed with the set: published inside the set's build.
+    rendering_fixed: std::sync::OnceLock<bool>,
 }
 
 impl Registry {
@@ -317,6 +341,8 @@ impl Registry {
         Registry {
             hashers: std::sync::OnceLock::new(),
             registered: std::sync::Mutex::new(Vec::new()),
+            rendering: std::sync::atomic::AtomicBool::new(false),
+            rendering_fixed: std::sync::OnceLock::new(),
         }
     }
 
@@ -334,6 +360,27 @@ impl Registry {
         r.push((std::any::TypeId::of::<T>(), typed_hash::<T>));
     }
 
+    /// [`value_key_by_rendering`] on this registry: the same lifetime as a
+    /// registration (fixed with the set; a later call panics).
+    pub(crate) fn enable_rendering(&self) {
+        let r = self.registered.lock().unwrap_or_else(|e| e.into_inner());
+        if self.hashers.get().is_some() {
+            drop(r);
+            panic!("conformance: value_key_by_rendering after the first value key");
+        }
+        self.rendering.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the rendering key is on, as fixed with the set (`get_with`
+    /// has run before any caller asks).
+    pub(crate) fn rendering(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = TEST_RENDERING.with(|r| r.get()) {
+            return on;
+        }
+        self.rendering_fixed.get().copied().unwrap_or(false)
+    }
+
     /// The set, built by `fixed` plus the registered types at the first call.
     /// `between` runs after the registrations are read and before the set is
     /// published (a no-op in production; tests use it to place a concurrent
@@ -348,6 +395,9 @@ impl Registry {
             for &(id, f) in registered.iter() {
                 map.entry(id).or_insert(f);
             }
+            let _ = self
+                .rendering_fixed
+                .set(self.rendering.load(std::sync::atomic::Ordering::SeqCst));
             between();
             map
         })
@@ -370,6 +420,11 @@ fn typed_hash<T: Hash + 'static>(value: &dyn std::any::Any, h: &mut DefaultHashe
 /// two chains. The key only selects the chain: equality is still decided by
 /// `Sig ==`, so an export's lines, ids and order are unchanged.
 ///
+/// With [`value_key_by_rendering`] on, a type that is not registered is keyed
+/// by its parsed `{:?}` rendering instead; registering a type
+/// then replaces that with its `Hash`, which is cheaper, and is the way to key
+/// a type whose rendering disagrees with its `==`.
+///
 /// Call it before the first exploration (in `main`): the set is fixed at the
 /// first lookup of a value's hasher (the first value key of a signature that
 /// holds a value; keys of signatures without values do not fix it, and do not
@@ -378,6 +433,32 @@ fn typed_hash<T: Hash + 'static>(value: &dyn std::any::Any, h: &mut DefaultHashe
 /// fixed set is kept with its own hasher.
 pub fn register_value_hash<T: Hash + 'static>() {
     REGISTRY.register::<T>();
+}
+
+/// Turns on the rendering value key for this process: a
+/// value whose type is neither in the fixed set nor registered is then keyed
+/// by its `{:?}` rendering, parsed by the export's grammar (a set's elements
+/// in sorted order; a rendering outside the grammar keeps the constant key),
+/// instead of the constant that puts every such signature of one shape in
+/// one chain (each insertion and query then compares the whole bucket:
+/// quadratic). Off by default.
+///
+/// **When it is safe:** the key must agree with `==` (`a == b` implies equal
+/// renderings up to a set's order) for every message type of the program that
+/// is not registered. Derived `PartialEq` with derived `Debug` agree for the
+/// usual payloads (integers, strings, bools, enums, structs, tuples, `Vec`,
+/// `Option`, `HashSet`, `BTreeSet`), but not when a field's own `==`
+/// normalises what its `Debug` prints (`PathBuf`: `"a/b" == "a//b"`), nor for
+/// a hand-written `PartialEq` that ignores a printed field. A type that
+/// disagrees puts equal values in two chains: duplicate slots in an export
+/// and possibly false reports in the in-memory engines. Register such a type
+/// (`register_value_hash`, with a `Hash` that agrees with its `==`), or leave
+/// the switch off.
+///
+/// Call it before the first exploration, as `register_value_hash`: the
+/// switch is fixed with the hasher set, and a later call panics.
+pub fn value_key_by_rendering() {
+    REGISTRY.enable_rendering();
 }
 
 fn value_hashers() -> &'static HasherSet {
@@ -426,10 +507,15 @@ impl Sig {
     /// Equality-compatible second-level key, using fixed-key DefaultHasher.
     /// Hashes i8–i128, u8–u128, isize, usize, bool, char, String, and Option<T>,
     /// Vec<T>, (T, U), (T, U, V) of those scalars only (no nested containers),
-    /// and DecVal (a file's decoded value). Floats, &str, () and all other
-    /// types are outside this fixed set.
-    /// Unsupported values contribute only a constant. The shape hash and all
-    /// slot/order identities remain unchanged; byte estimates exclude the maps.
+    /// and DecVal (a file's decoded value), plus the registered types
+    /// (`register_value_hash`). Every other value contributes a constant,
+    /// unless `value_key_by_rendering` is on: then it is keyed by its `{:?}`
+    /// rendering parsed by the export's grammar (`interchange::rendering_key`:
+    /// a set's elements in sorted order), and a rendering outside that grammar
+    /// (a float, a hand-written `Debug`) keeps the constant
+    /// (the switch's documentation says when that key agrees with `==`). The
+    /// shape hash and all slot/order identities remain unchanged; byte
+    /// estimates exclude the maps.
     pub(crate) fn value_key(&self) -> u64 {
         #[cfg(test)]
         if let Some(key) = TEST_KEY.with(|key| key.get()) {
@@ -451,7 +537,17 @@ impl Sig {
                     if let Some(hash) = value_hashers().get(&any.type_id()) {
                         hash(any, &mut h);
                     } else {
-                        0u8.hash(&mut h);
+                        // With `value_key_by_rendering`, any other type by its
+                        // parsed rendering (G1's grammar, sets in sorted order); otherwise,
+                        // and outside the grammar, a constant.
+                        match REGISTRY
+                            .rendering()
+                            .then(|| crate::conformance::interchange::rendering_key(value))
+                            .flatten()
+                        {
+                            Some(k) => (1u8, k).hash(&mut h),
+                            None => 0u8.hash(&mut h),
+                        }
                     }
                 }
             }

@@ -360,6 +360,55 @@ impl<'a> DbgParser<'a> {
     }
 }
 
+/// The value key of a value whose type has no registered or
+/// fixed hasher (`Sig::value_key`). The `Debug` rendering is parsed by G1's
+/// grammar and the parsed form hashed, a set's elements in sorted order of
+/// their own hashes (as G1 sorts them), so two values whose renderings differ
+/// only in a set's iteration order (`HashSet`, `HashMap`) get one key. `None`
+/// for a rendering outside the grammar (a float, a hand-written `Debug`): the
+/// caller keeps the constant key there. Thread ids are hashed by number; no
+/// name is read, so the key leaves the export's thread bookkeeping alone.
+pub(crate) fn rendering_key(v: &Val) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    fn walk(v: &DbgVal, h: &mut std::collections::hash_map::DefaultHasher) {
+        match v {
+            DbgVal::Int(i) => (0u8, *i).hash(h),
+            DbgVal::Bool(b) => (1u8, *b).hash(h),
+            DbgVal::Str(s) => (2u8, s).hash(h),
+            DbgVal::Named(tag, fields) => {
+                (3u8, tag, fields.len()).hash(h);
+                fields.iter().for_each(|f| walk(f, h));
+            }
+            DbgVal::List(items) => {
+                (4u8, items.len()).hash(h);
+                items.iter().for_each(|x| walk(x, h));
+            }
+            DbgVal::Set(items) => {
+                let mut keys: Vec<u64> = items
+                    .iter()
+                    .map(|x| {
+                        let mut e = std::collections::hash_map::DefaultHasher::new();
+                        walk(x, &mut e);
+                        e.finish()
+                    })
+                    .collect();
+                keys.sort_unstable();
+                (5u8, keys).hash(h);
+            }
+            DbgVal::Thread(n) => (6u8, *n).hash(h),
+        }
+    }
+    let text = format!("{:?}", &*v.val);
+    let mut p = DbgParser { s: &text, pos: 0 };
+    let x = p.value().ok()?;
+    if p.pos != text.len() {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(&x, &mut h);
+    Some(h.finish())
+}
+
 /// The canonical bytes of a parsed value (G1-1).
 fn render_dbg(
     v: &DbgVal, threads: &ThreadNames, out: &mut String,

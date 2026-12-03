@@ -391,7 +391,7 @@ pub use interchange::{
     JoinError, JoinReport, MergeStats,
 };
 pub use decide::DEFAULT_DECIDE_BUDGET;
-pub use sig::register_value_hash;
+pub use sig::{register_value_hash, value_key_by_rendering};
 pub use pairing::{
     check_pairing, check_pairing_keep, check_pairing_program, PairingItem, PairingOpts, PairingReport, ProgramSide,
 };
