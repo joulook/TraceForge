@@ -6,8 +6,8 @@
 //! - `--stream`: the first line-encoding error or collision met (`stream_refusal`), then the
 //!   deferred lines (those reading a thread name) rendered with the run's names, then the first
 //!   payload refusal;
-//! - in memory: every line rendered (an encoding error first), then the first payload refusal,
-//!   then a collision.
+//! - in memory (`--in-memory`; `--stream` is the sequential default): every line rendered (an
+//!   encoding error first), then the first payload refusal, then a collision.
 //!
 //! Every run's outcome (exit code, the text before the measurements, the file's bytes) is also
 //! appended to `$ONEPASS_DUMP` when set, so that two builds can be compared byte for byte.
@@ -212,7 +212,8 @@ fn export(dir: &Path, variant: &str, mode: &str) -> Ex {
         .collect();
     match mode {
         "stream" => args.push("--stream".into()),
-        "mem" => {}
+        // `--stream` is the sequential default (5a85f7c): the in-memory export is `--in-memory`.
+        "mem" => args.push("--in-memory".into()),
         "threads4" => args.extend(["--threads".into(), "4".into()]),
         m => panic!("mode {m}"),
     }
