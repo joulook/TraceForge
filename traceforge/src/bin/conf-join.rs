@@ -54,7 +54,7 @@ usage: conf-join [--merge] [--decide [--decide-budget N]] [--no-pairing-check]
                         `ROLE: no P`, `ROLE: P then P`, `ROLE: P then no P` or
                         `ROLE: P step P` (sends after the first P up to the next receive);
                         P `s TAG` or `r TAG`, or with fields `TAG(F, ..)`, F `_`, an
-                        integer, \"string\", true, false, null, `NAME` or `NAME(F, ..)`
+                        integer, a string in double quotes, true, false, null, `NAME` or `NAME(F, ..)`
   --require NAME        exit 1 when the slice NAME is not reached (a declared --cover)
   --residual-out FILE   also write the uncovered lines as JSON lines (format conf-join-residual,
                         version 1: a header, one record per uncovered line, the verdict and counts)
