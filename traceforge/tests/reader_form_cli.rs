@@ -22,6 +22,15 @@ const HEAD_FORM: &str = "the header is not in the form the writers emit (compact
     order format, minor, tool, program, size, visible, roles, model, enumeration, seed, iterations, the \
     online fields, encoding): it differs at byte ";
 
+/// stderr without `--merge`'s statistics line, which must be there exactly when `merge` (P5
+/// amendment 1, Part B moved it from stdout to stderr).
+fn without_merge_note(stderr: &str, merge: bool) -> String {
+    let (notes, rest): (Vec<&str>, Vec<&str>) =
+        stderr.lines().partition(|l| l.starts_with("conf-join: merge: spec_groups="));
+    assert_eq!(notes.len(), usize::from(merge), "the merge line: {stderr}");
+    rest.iter().map(|l| format!("{l}\n")).collect()
+}
+
 fn conf_join(args: &[&str]) -> (String, String, i32) {
     let out = {
         let _r = spawn_guard();
@@ -196,7 +205,7 @@ fn any_n_within_the_common_domain_is_accepted() {
                 // file has no lines).
                 let warn = if check { concat!("conf-join: pairing: warning: C13: the tag \"M\" (arities {2}) occurs ",
                     "only in the implementation; the join reports the lines that carry it as uncovered\n") } else { "" };
-                assert_eq!((code, e.as_str()), (1, warn), "{name} {a:?}");
+                assert_eq!((code, without_merge_note(&e, merge).as_str()), (1, warn), "{name} {a:?}");
                 assert!(o.contains("verdict: violation\n"), "{name}: {o}");
                 assert!(o.lines().any(|l| l == format!("uncovered_total: {total}")), "{name}: {o}");
             }
@@ -223,7 +232,7 @@ fn optional_header_fields_are_accepted() {
             let mut a: Vec<&str> = if merge { vec!["--merge"] } else { vec![] };
             a.extend([spec.to_str().unwrap(), imp.to_str().unwrap()]);
             let (o, e, code) = conf_join(&a);
-            assert_eq!((code, e.as_str()), (0, ""), "{name} merge={merge}");
+            assert_eq!((code, without_merge_note(&e, merge).as_str()), (0, ""), "{name} merge={merge}");
             assert!(o.contains(verdict), "{name} merge={merge}: {o}");
         }
     }
@@ -286,7 +295,7 @@ fn jmc_files_are_accepted() {
             let mut a: Vec<&str> = if merge { vec!["--merge"] } else { vec![] };
             a.extend([sp.to_str().unwrap(), ip.to_str().unwrap()]);
             let (o, e, code) = conf_join(&a);
-            assert_eq!((code, e.as_str()), (0, warn), "{name} merge={merge}");
+            assert_eq!((code, without_merge_note(&e, merge).as_str()), (0, warn), "{name} merge={merge}");
             let verdict = if name == "sampled" { "verdict: no verdict (sampled)\n" } else { "verdict: conforms\n" };
             assert!(o.contains(verdict), "{name} merge={merge}: {o}");
         }
@@ -337,7 +346,7 @@ fn traceforge_files_are_accepted() {
             let mut args: Vec<&str> = if merge { vec!["--merge"] } else { vec![] };
             args.extend([a, b]);
             let (out, err, c) = conf_join(&args);
-            assert_eq!((c, err.as_str()), (code, ""), "{args:?}");
+            assert_eq!((c, without_merge_note(&err, merge).as_str()), (code, ""), "{args:?}");
             assert!(out.contains("verdict:"), "{args:?}: {out}");
         }
     }

@@ -183,7 +183,6 @@ fn print_to_equals_render_for_every_line_kind() {
         "verdict: conforms",
         "verdict: violation",
         " (partial)",
-        "merge: ",
         "uncovered: ",
         "decide: ",
         "  decide: ",
@@ -193,6 +192,25 @@ fn print_to_equals_render_for_every_line_kind() {
         assert!(
             seen.contains(kind),
             "no `{kind}` line was compared:\n{seen}"
+        );
+    }
+    // `--merge`'s statistics line is not part of the report (P5 amendment 1, Part B): it is
+    // `merge_note`, which conf-join prints to stderr. Every merge report has it, no other does,
+    // and no rendered report holds it.
+    for (what, r) in &cases {
+        let note = r.merge_note();
+        if what.contains("merge") {
+            assert!(
+                note.as_deref()
+                    .is_some_and(|n| n.starts_with("merge: spec_groups=")),
+                "{what}: {note:?}"
+            );
+        } else {
+            assert_eq!(note, None, "{what}");
+        }
+        assert!(
+            !r.render().contains("merge: "),
+            "{what}: the merge line in the report"
         );
     }
     let big = cases

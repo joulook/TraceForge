@@ -117,8 +117,28 @@ fn stdout(out: &Output, code: i32) -> String {
         "conformance: decide: {:?}",
         out
     );
-    assert!(out.stderr.is_empty(), "conformance: decide: {:?}", out);
+    // `--merge`'s statistics line is on stderr (P5 amendment 1, Part B); nothing else may be.
+    assert!(
+        is_empty_or_merge_note(&String::from_utf8_lossy(&out.stderr)),
+        "conformance: decide: {:?}",
+        out
+    );
     String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+/// Empty, or exactly one `conf-join: merge: spec_groups=N max_group_lines=M` line.
+fn is_empty_or_merge_note(stderr: &str) -> bool {
+    let Some(rest) = stderr.strip_prefix("conf-join: merge: spec_groups=") else {
+        return stderr.is_empty();
+    };
+    let Some((groups, rest)) = rest.split_once(" max_group_lines=") else {
+        return false;
+    };
+    let Some(lines) = rest.strip_suffix('\n') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(groups) && digits(lines)
 }
 
 fn decisions(text: &str) -> Vec<&str> {
@@ -469,8 +489,11 @@ fn decide_unused_large_counts_are_not_refused_in_both_modes() {
         // These groups straddle the small miss, exercising both load and drain.
         let mut before = large.clone();
         before["statuses"]["A"] = json!("blocked");
-        let mut after = large.clone();
-        after["statuses"]["A"] = json!("err");
+        // The group after the miss is the large row itself (statuses `done`): its word for `A`
+        // (`{"s":"A"}` repeated) sorts after the small rows' (`{"s":"A"},{"r":"ok"}`), so the groups
+        // are blocked < small < large in byte order. It used status `err` before, which C19 now
+        // refuses on the specification side.
+        let after = large.clone();
         let spec = [before, after, row([0, 1, 0, 1])];
         let imp = [row([0, 0, 0, 1])];
         let text = stdout(&f.run(merge, &["--decide"], &spec, &imp), 1);
