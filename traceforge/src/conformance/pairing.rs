@@ -330,7 +330,9 @@ fn read_side(
         })
     };
     // `N2`: a gzip file is read decompressed (detected by its first bytes).
-    let mut lines = super::summary_io::open(path).map_err(|e| at(None, e.to_string()))?.lines();
+    let mut lines = super::summary_io::open(path)
+        .map_err(|e| at(None, e.to_string()))?
+        .lines();
     let first = match lines.next() {
         Some(l) => l.map_err(|e| at(None, e.to_string()))?,
         None => return Err(at(None, "the file is empty".into())),
@@ -425,11 +427,14 @@ fn read_side(
         // C19 (P5 amendment 1): no specification line has status `err`.
         if spec {
             if let Ok((_, summary, _)) = &parsed {
-                if sorted
-                    .iter()
-                    .any(|n| summary.sig.status(n) == Some(crate::conformance::morphism::Status::Errored))
-                {
-                    fail(report, "C19", crate::conformance::interchange::c19_text(number));
+                if sorted.iter().any(|n| {
+                    summary.sig.status(n) == Some(crate::conformance::morphism::Status::Errored)
+                }) {
+                    fail(
+                        report,
+                        "C19",
+                        crate::conformance::interchange::c19_text(number),
+                    );
                 }
             }
         }
@@ -475,7 +480,11 @@ fn read_side(
                 if spec {
                     if let Some(Value::Object(sm)) = m.get("statuses") {
                         if sm.values().any(|v| v.as_str() == Some("err")) {
-                            fail(report, "C19", crate::conformance::interchange::c19_text(number));
+                            fail(
+                                report,
+                                "C19",
+                                crate::conformance::interchange::c19_text(number),
+                            );
                         }
                     }
                 }

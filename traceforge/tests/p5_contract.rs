@@ -365,10 +365,19 @@ fn roles_joins_and_online() {
         assert_eq!(out.status.code(), Some(0), "conformance: same roles join");
         // P5 amendment 1, Part B: `--merge`'s statistics line is the only stderr.
         let err = String::from_utf8(out.stderr).unwrap();
-        let rest: Vec<&str> = err.lines().filter(|l| !l.starts_with("conf-join: merge: ")).collect();
-        assert!(rest.is_empty(), "conformance: minor-1 joins need no warning: {err}");
-        assert_eq!(err.lines().count() - rest.len(), usize::from(flags.contains(&"--merge")),
-            "conformance: the merge line under --merge only: {err}");
+        let rest: Vec<&str> = err
+            .lines()
+            .filter(|l| !l.starts_with("conf-join: merge: "))
+            .collect();
+        assert!(
+            rest.is_empty(),
+            "conformance: minor-1 joins need no warning: {err}"
+        );
+        assert_eq!(
+            err.lines().count() - rest.len(),
+            usize::from(flags.contains(&"--merge")),
+            "conformance: the merge line under --merge only: {err}"
+        );
     }
     for threads in ["1", "2"] {
         let (text, code) = cli(&[], Arc::new(|| {}), &[
@@ -553,8 +562,11 @@ fn legacy_warning_stays_on_stderr() {
             if flags.contains(&"--merge") {
                 want_err.push_str("conf-join: merge: spec_groups=0 max_group_lines=0\n");
             }
-            assert_eq!(String::from_utf8(out.stderr).unwrap(), want_err,
-                "conformance: legacy stderr");
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                want_err,
+                "conformance: legacy stderr"
+            );
             let stdout = String::from_utf8(out.stdout).unwrap();
             let mut expected = concat!(
                 "spec: tool=test program=p size= model=p2p enumeration=complete\n",

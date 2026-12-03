@@ -197,7 +197,8 @@ pub(crate) fn without_fields(t: &str, drop: &[&str]) -> Option<String> {
 
 /// The first line of a summary file (decompressed if it is gzip, `N2`), without its newline.
 fn first_line(path: &Path) -> Result<String, JoinError> {
-    let mut r = super::summary_io::open(path).map_err(|e| refused(format!("{}: {e}", path.display())))?;
+    let mut r =
+        super::summary_io::open(path).map_err(|e| refused(format!("{}: {e}", path.display())))?;
     let mut line = String::new();
     r.read_line(&mut line)
         .map_err(|e| refused(format!("{}: {e}", path.display())))?;

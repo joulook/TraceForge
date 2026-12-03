@@ -2077,7 +2077,12 @@ impl Must {
     /// Runs under the `borrow_mut` `traceforge::assert` already holds, and
     /// takes no second borrow: re-entering through `Must::current()` or the
     /// `Rc<RefCell<Must>>` here would panic, not degrade.
-    pub(crate) fn conf_assert_failure(&mut self, fallback_name: String, pos: Event, msg: Option<String>) {
+    pub(crate) fn conf_assert_failure(
+        &mut self,
+        fallback_name: String,
+        pos: Event,
+        msg: Option<String>,
+    ) {
         // **Visibility is resolved first, above the latch test** (gate-4
         // round 2, M1). The previous order returned early with
         // `fallback_name` — `lib.rs`'s *runtime task name* — which is a
@@ -2343,7 +2348,8 @@ impl Must {
         // whether the stopped thread's `Block(Assert)` ends the execution as blocked or not); and
         // `check_blocked` names only the first block it meets.
         if self.config.assertions_as_err && self.is_consistent() {
-            let (other, in_main) = crate::conformance::interchange::assert_threads(&self.current.graph);
+            let (other, in_main) =
+                crate::conformance::interchange::assert_threads(&self.current.graph);
             if other && !in_main {
                 self.telemetry.counter(ASSERTS.to_owned());
             }

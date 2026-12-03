@@ -174,7 +174,12 @@ pub(crate) fn replay(config: Config, f: Arc<dyn Fn() + Send + Sync>, rec: &Graph
     // stopped thread is replayed as summarised: suspended at the assertion, and a join of it
     // returns `Err` (`thread::AssertionStopped`, `Must::stopped_at_assertion`).
     let mut config = config;
-    if rec.events.iter().flatten().any(|e| matches!(e, Ev::Error(_))) {
+    if rec
+        .events
+        .iter()
+        .flatten()
+        .any(|e| matches!(e, Ev::Error(_)))
+    {
         config.assertions_as_err = true;
     }
     let names = &rec.names;
@@ -303,10 +308,12 @@ pub(crate) fn replay(config: Config, f: Arc<dyn Fn() + Send + Sync>, rec: &Graph
                             (Ev::TCreate(a), Ev::TCreate(b)) | (Ev::TJoin(a), Ev::TJoin(b)) => (a != b).then_some("child"),
                             // An `ERROR` matches only the same message (§8.5: the same check
                             // with the same message at the same point).
-                            (Ev::End | Ev::Blk | Ev::Error(_), Ev::End | Ev::Blk | Ev::Error(_)) => {
-                                (!same_kind(exp, &have) || (matches!(exp, Ev::Error(_)) && exp != &have))
-                                    .then_some("status")
-                            }
+                            (
+                                Ev::End | Ev::Blk | Ev::Error(_),
+                                Ev::End | Ev::Blk | Ev::Error(_),
+                            ) => (!same_kind(exp, &have)
+                                || (matches!(exp, Ev::Error(_)) && exp != &have))
+                                .then_some("status"),
                             (Ev::End | Ev::Blk | Ev::Error(_), _) => Some("overrun"),
                             (_, Ev::End | Ev::Blk | Ev::Error(_)) => Some("early-end"),
                             _ => (!same_kind(exp, &have)).then_some("event"),

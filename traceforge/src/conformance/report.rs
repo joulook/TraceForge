@@ -3099,7 +3099,10 @@ impl interchange::JoinReport {
     /// `impl_summaries`). `None` for the in-memory join.
     pub fn merge_note(&self) -> Option<String> {
         self.merge.as_ref().map(|m| {
-            format!("merge: spec_groups={} max_group_lines={}", m.spec_groups, m.max_group_lines)
+            format!(
+                "merge: spec_groups={} max_group_lines={}",
+                m.spec_groups, m.max_group_lines
+            )
         })
     }
 
@@ -3138,7 +3141,11 @@ impl interchange::JoinReport {
                 Some(e) => format!("\"{}\"", e.decision.outcome.word()),
                 None => "null".to_owned(),
             };
-            writeln!(w, "{{\"kind\":\"{}\",\"line\":{line},\"decide\":{decide}}}", class.name())?;
+            writeln!(
+                w,
+                "{{\"kind\":\"{}\",\"line\":{line},\"decide\":{decide}}}",
+                class.name()
+            )?;
         }
         let verdict = match self.verdict {
             Verdict::Conforms => "conforms",
@@ -3187,7 +3194,10 @@ impl interchange::JoinReport {
                 })
             }
         }
-        let mut io = Io { w: std::io::BufWriter::new(w), err: None };
+        let mut io = Io {
+            w: std::io::BufWriter::new(w),
+            err: None,
+        };
         self.render_into(&mut io);
         if let Some(e) = io.err {
             // Nothing more is written after the first error: the buffer is discarded, not flushed

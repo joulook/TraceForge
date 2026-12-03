@@ -421,7 +421,8 @@ fn step_of(
         // the run as before.
         let (other, in_main) = super::interchange::assert_threads(g);
         if in_main {
-            let msg = failed_assertion(g).unwrap_or_else(|| "assertion failure on thread `main`".to_owned());
+            let msg = failed_assertion(g)
+                .unwrap_or_else(|| "assertion failure on thread `main`".to_owned());
             return (Step::Failed(msg), probe);
         }
         probe.assertion = other;
@@ -589,7 +590,8 @@ pub(crate) fn online(
     let index_started = Instant::now();
     let file = read_file(spec_path).map_err(|e| OnlineError::Spec(e.0))?;
     // C19 (P5 amendment 1): a specification line with status `err` is refused at load.
-    crate::conformance::interchange::refuse_spec_err(&file, spec_path).map_err(|e| OnlineError::Spec(e.0))?;
+    crate::conformance::interchange::refuse_spec_err(&file, spec_path)
+        .map_err(|e| OnlineError::Spec(e.0))?;
     if file.head.enumeration != Enumeration::Complete {
         return Err(OnlineError::NotComplete {
             path: spec_path.display().to_string(),

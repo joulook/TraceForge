@@ -769,8 +769,16 @@ fn run_named_roles(
             let explore_ms = explore_started.elapsed().as_millis();
             *block =
                 measure::of_count(&stats, side, explore_ms, started.elapsed().as_millis()).render();
-            let mut text = format!("execs={} blocked={}\n{}", stats.execs, stats.block,
-                stats.threshold.as_ref().map(|r| format!("{r}\n")).unwrap_or_default());
+            let mut text = format!(
+                "execs={} blocked={}\n{}",
+                stats.execs,
+                stats.block,
+                stats
+                    .threshold
+                    .as_ref()
+                    .map(|r| format!("{r}\n"))
+                    .unwrap_or_default()
+            );
             // P5 amendment 1 (B9): the assertion count, and exit 1 when it is not 0.
             if o.assertions_as_err {
                 text.push_str(&assertions_line(stats.assertions));
@@ -989,8 +997,14 @@ fn run_named_roles(
                 "--graphs-limit",
             ];
             let flags = [
-                "--stop-at-first", "--dump-large-graph", "--audit-graphs", "--no-pairing-check",
-                "--only-blocked", "--stream", "--in-memory", "--assertions-as-err",
+                "--stop-at-first",
+                "--dump-large-graph",
+                "--audit-graphs",
+                "--no-pairing-check",
+                "--only-blocked",
+                "--stream",
+                "--in-memory",
+                "--assertions-as-err",
             ];
             if let Some(a) = foreign_option(&args[1..], &valued, &flags) {
                 return fail(format!("online does not take `{a}`"));

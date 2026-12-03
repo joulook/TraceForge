@@ -368,7 +368,8 @@ impl Registry {
             drop(r);
             panic!("conformance: value_key_by_rendering after the first value key");
         }
-        self.rendering.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.rendering
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether the rendering key is on, as fixed with the set (`get_with`
@@ -385,7 +386,11 @@ impl Registry {
     /// `between` runs after the registrations are read and before the set is
     /// published (a no-op in production; tests use it to place a concurrent
     /// registration in that window).
-    pub(crate) fn get_with(&self, fixed: impl FnOnce() -> HasherSet, between: impl FnOnce()) -> &HasherSet {
+    pub(crate) fn get_with(
+        &self,
+        fixed: impl FnOnce() -> HasherSet,
+        between: impl FnOnce(),
+    ) -> &HasherSet {
         if let Some(h) = self.hashers.get() {
             return h;
         }
@@ -407,7 +412,10 @@ impl Registry {
 static REGISTRY: Registry = Registry::new();
 
 fn typed_hash<T: Hash + 'static>(value: &dyn std::any::Any, h: &mut DefaultHasher) {
-    value.downcast_ref::<T>().expect("conformance: typed value hash").hash(h);
+    value
+        .downcast_ref::<T>()
+        .expect("conformance: typed value hash")
+        .hash(h);
 }
 
 /// Adds a program's message type to the value-key hashers, so that

@@ -127,7 +127,10 @@ fn main() -> ExitCode {
             required.push(v);
         }
     }
-    if let Some(r) = required.iter().find(|r| !covers.iter().any(|c| &c.name == *r)) {
+    if let Some(r) = required
+        .iter()
+        .find(|r| !covers.iter().any(|c| &c.name == *r))
+    {
         eprintln!("conf-join: --require {r}: no --cover names it");
         return ExitCode::from(2);
     }
@@ -198,7 +201,12 @@ fn main() -> ExitCode {
     let (spec, imp) = (Path::new(spec), Path::new(imp));
     let pairing_opts = traceforge::conformance::PairingOpts { merge, decide };
     if check_only {
-        if no_check || budget_given || witness.is_some() || !covers.is_empty() || residual_out.is_some() {
+        if no_check
+            || budget_given
+            || witness.is_some()
+            || !covers.is_empty()
+            || residual_out.is_some()
+        {
             eprintln!("conf-join: --check-pairing takes only --merge and --decide");
             return ExitCode::from(2);
         }
@@ -216,11 +224,15 @@ fn main() -> ExitCode {
     // The residual file may not be an input (also through a link) or lie in the
     // witness directory; checked before the join, so nothing is read and then overwritten.
     if let Some(path) = &residual_out {
-        if let Err(e) = residual_collision(path, spec, imp, witness.as_ref().map(|o| o.dir.as_path())) {
+        if let Err(e) =
+            residual_collision(path, spec, imp, witness.as_ref().map(|o| o.dir.as_path()))
+        {
             eprintln!("conf-join: refused: --residual-out {}: {e}", path.display());
             print!(
                 "{}",
-                traceforge::conformance::JoinReport::refused_measurements(started.elapsed().as_millis())
+                traceforge::conformance::JoinReport::refused_measurements(
+                    started.elapsed().as_millis()
+                )
             );
             return ExitCode::from(2);
         }
@@ -300,18 +312,23 @@ fn main() -> ExitCode {
             if let (Some(path), Some(tmp)) = (&residual_out, &staged) {
                 // Created exclusively: an existing file at the staging path (or a link there) is never
                 // written through or removed.
-                let created = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp);
+                let created = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(tmp);
                 let written = match created {
                     Err(e) => Err(format!("creating the staging file {}: {e}", tmp.display())),
                     Ok(f) => {
                         staging.0 = Some(tmp.clone());
-                        report.write_residual(std::io::BufWriter::new(f), merge).map_err(|e| {
-                            let mut m = e.to_string();
-                            if let Some(c) = staging.remove() {
-                                m.push_str(&format!("; {c}"));
-                            }
-                            m
-                        })
+                        report
+                            .write_residual(std::io::BufWriter::new(f), merge)
+                            .map_err(|e| {
+                                let mut m = e.to_string();
+                                if let Some(c) = staging.remove() {
+                                    m.push_str(&format!("; {c}"));
+                                }
+                                m
+                            })
                     }
                 };
                 if let Err(e) = written {
@@ -384,7 +401,10 @@ fn main() -> ExitCode {
 /// The temporary file the residual is written to before it is renamed into place
 /// (beside the destination, so the rename stays on one file system).
 fn staging_path(path: &Path) -> std::path::PathBuf {
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(format!(".conf-join-{}.tmp", std::process::id()));
     path.with_file_name(name)
 }
@@ -463,7 +483,9 @@ fn residual_collision(
         let full = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+            std::env::current_dir()
+                .map(|d| d.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
         };
         resolve_path(&full, 0)
     };

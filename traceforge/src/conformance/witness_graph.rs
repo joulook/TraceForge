@@ -282,7 +282,9 @@ pub(crate) fn threads_json(g: &ExecutionGraph, visible: &[String]) -> Result<Str
                 // `assert_msg`, `BLK` for every other block.
                 LabelEnum::Block(b) => match b.msg() {
                     Some(m) => {
-                        if m.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+                        if m.chars()
+                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                        {
                             return refused("an assertion message contains a control character or line separator");
                         }
                         format!("{{\"e\":\"ERROR\",\"msg\":{}}}", json_string(m))

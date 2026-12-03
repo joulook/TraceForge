@@ -172,7 +172,9 @@ impl Shared {
                         // failed write of the spill.
                         #[cfg(test)]
                         let injected = {
-                            let n = self.spill_adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let n = self
+                                .spill_adds
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             self.spill_fail_at.is_some_and(|k| n >= k)
                         };
                         #[cfg(not(test))]
@@ -310,7 +312,8 @@ pub(crate) fn export_partitioned_stream<P>(
 where
     P: Fn() + Send + Sync + 'static,
 {
-    export_partitioned_inner(cc, program, header, path, ExportPSeams::default(), true).map(|r| r.stats)
+    export_partitioned_inner(cc, program, header, path, ExportPSeams::default(), true)
+        .map(|r| r.stats)
 }
 
 /// [`export_partitioned`] with the test seam and the storage record.

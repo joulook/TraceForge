@@ -245,7 +245,8 @@ fn step(
             let (other, in_main) = super::interchange::assert_threads(g);
             if in_main {
                 return fail(
-                    failed_assertion(g).unwrap_or_else(|| "assertion failure on thread `main`".to_owned()),
+                    failed_assertion(g)
+                        .unwrap_or_else(|| "assertion failure on thread `main`".to_owned()),
                 );
             }
             w.acc.assertions += usize::from(other);
@@ -387,7 +388,8 @@ pub(crate) fn online_partitioned_roles(
     let index_started = Instant::now();
     let file = read_file(spec_path).map_err(|e| OnlineError::Spec(e.0))?;
     // C19 (P5 amendment 1): a specification line with status `err` is refused at load.
-    crate::conformance::interchange::refuse_spec_err(&file, spec_path).map_err(|e| OnlineError::Spec(e.0))?;
+    crate::conformance::interchange::refuse_spec_err(&file, spec_path)
+        .map_err(|e| OnlineError::Spec(e.0))?;
     if file.head.enumeration != Enumeration::Complete {
         return Err(OnlineError::NotComplete {
             path: spec_path.display().to_string(),
@@ -490,7 +492,18 @@ pub(crate) fn online_partitioned_roles(
             let audit = config.graph_audit.clone();
             let assertions_as_err = config.assertions_as_err;
             ctx.set_sink(Box::new(move |g, _state| {
-                step(g, &visible, &names, &roles, &shared, started, flush_entries, &seams, &audit, assertions_as_err)
+                step(
+                    g,
+                    &visible,
+                    &names,
+                    &roles,
+                    &shared,
+                    started,
+                    flush_entries,
+                    &seams,
+                    &audit,
+                    assertions_as_err,
+                )
             }));
             must.enable_conformance_partitioned(ctx);
         })

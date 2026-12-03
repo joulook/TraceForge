@@ -383,7 +383,10 @@ fn passing_pairs_check_ok_and_join_as_before() {
         // P5 amendment 1, Part B: `--merge` adds its statistics line after the warning.
         let mut want = "warning: roles were not compared (minor-0 header)\n".to_owned();
         if flags.contains(&"--merge") {
-            let note = e.lines().find(|l| l.starts_with("conf-join: merge: spec_groups=")).unwrap_or("(missing)");
+            let note = e
+                .lines()
+                .find(|l| l.starts_with("conf-join: merge: spec_groups="))
+                .unwrap_or("(missing)");
             want.push_str(&format!("{note}\n"));
         }
         assert_eq!(e, want, "{e}");

@@ -189,8 +189,9 @@ fn with(graph: &str, join: &str, nearest: &str) -> String {
 /// `stderr` without `--merge`'s `conf-join: merge: …` line (P5 amendment 1, Part B), which must
 /// be there exactly when `merge`; stdout never carries it.
 fn without_merge_note(stderr: &str, merge: bool) -> String {
-    let (notes, rest): (Vec<&str>, Vec<&str>) =
-        stderr.lines().partition(|l| l.starts_with("conf-join: merge: spec_groups="));
+    let (notes, rest): (Vec<&str>, Vec<&str>) = stderr
+        .lines()
+        .partition(|l| l.starts_with("conf-join: merge: spec_groups="));
     assert_eq!(notes.len(), usize::from(merge), "the merge line: {stderr}");
     rest.iter().map(|l| format!("{l}\n")).collect()
 }

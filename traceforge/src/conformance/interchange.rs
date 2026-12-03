@@ -963,7 +963,11 @@ pub(crate) fn header_line(
 
 /// [`header_line`] with the file's `enumeration`: `bounded` for `export --only-blocked`.
 pub(crate) fn header_line_enumerated(
-    h: &ExportHeader, names: &[String], roles: &[String], model: &str, enumeration: Enumeration,
+    h: &ExportHeader,
+    names: &[String],
+    roles: &[String],
+    model: &str,
+    enumeration: Enumeration,
 ) -> String {
     let visible: Vec<String> = names.iter().map(|n| json_string(n)).collect();
     let roles: Vec<String> = roles.iter().map(|n| json_string(n)).collect();
@@ -1106,10 +1110,19 @@ where
     P: Fn() + Send + Sync + 'static,
 {
     let wanted = store.is_some();
-    let store = Rc::new(RefCell::new(
-        store.map(|o| crate::conformance::witness_graph::StoreBuilder::new(o, &cc.visible)),
-    ));
-    let r = export_inner(cc, program, header, path, seams, &store, only_blocked, stream);
+    let store = Rc::new(RefCell::new(store.map(|o| {
+        crate::conformance::witness_graph::StoreBuilder::new(o, &cc.visible)
+    })));
+    let r = export_inner(
+        cc,
+        program,
+        header,
+        path,
+        seams,
+        &store,
+        only_blocked,
+        stream,
+    );
     let report = match (&r, wanted) {
         (_, false) => None,
         (Err(_), true) => None,
@@ -1222,7 +1235,9 @@ where
     let refusal = Rc::new(RefCell::new(None));
     let payload_refusal = Rc::new(RefCell::new(None));
     if stream && store.borrow().is_some() {
-        return Err(ExportError::Io("--stream does not write a graph store".to_owned()));
+        return Err(ExportError::Io(
+            "--stream does not write a graph store".to_owned(),
+        ));
     }
     // `--stream`: the spill, and the first encoding error met (reported after the run, before
     // the payload refusals, as the in-memory export's encoding errors are).
@@ -1278,7 +1293,13 @@ where
                 // Counted as a completion, never summarised, indexed or stored.
                 let mut st = state.borrow_mut();
                 st.2 += 1;
-                export_progress(progress_every, st.2, &st.0, spill.borrow().as_ref(), line_bytes.get());
+                export_progress(
+                    progress_every,
+                    st.2,
+                    &st.0,
+                    spill.borrow().as_ref(),
+                    line_bytes.get(),
+                );
                 drop(st);
                 let mut pr = probe.borrow_mut();
                 pr.1 += 1;
@@ -1329,7 +1350,9 @@ where
                                 }
                                 Ok(super::line_spill::Added::Seen) => {}
                                 Ok(super::line_spill::Added::Collision) => {
-                                    stream_refusal.borrow_mut().get_or_insert(ExportError::Collision { line });
+                                    stream_refusal
+                                        .borrow_mut()
+                                        .get_or_insert(ExportError::Collision { line });
                                 }
                                 Err(e) => {
                                     *refusal.borrow_mut() =
@@ -1350,7 +1373,13 @@ where
                 new
             };
             st.2 += 1;
-            export_progress(progress_every, st.2, &st.0, spill.borrow().as_ref(), line_bytes.get());
+            export_progress(
+                progress_every,
+                st.2,
+                &st.0,
+                spill.borrow().as_ref(),
+                line_bytes.get(),
+            );
             // `--graphs`: the first execution of a new line, while the limit allows. Its time is
             // the store's, kept out of the summarise phase here and out of exploration below.
             let mut graph_time = Duration::ZERO;
@@ -1439,7 +1468,9 @@ where
             match sp.add(line.clone(), sig.hash128()) {
                 Ok(super::line_spill::Added::New) => shape.add_summary_bytes(len),
                 Ok(super::line_spill::Added::Seen) => {}
-                Ok(super::line_spill::Added::Collision) => return Err(ExportError::Collision { line }),
+                Ok(super::line_spill::Added::Collision) => {
+                    return Err(ExportError::Collision { line })
+                }
                 Err(e) => return Err(ExportError::Io(format!("{}: {e}", path.display()))),
             }
         }
@@ -2353,7 +2384,9 @@ pub(crate) fn c19_text(number: usize) -> String {
 
 /// Whether a summary has a role with status `err`.
 pub(crate) fn has_err(summary: &CompactSummary, names: &[String]) -> bool {
-    names.iter().any(|n| summary.sig.status(n) == Some(Status::Errored))
+    names
+        .iter()
+        .any(|n| summary.sig.status(n) == Some(Status::Errored))
 }
 
 /// C19 on a specification read whole (the plain join, `online --spec`): it holds without the
@@ -2456,7 +2489,9 @@ enum LineError {
 impl FileLines {
     /// The file at `path`, decompressed if it is gzip (`N2`, `summary_io::open`).
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        Ok(Self::from_reader(summary_io::open(path).map_err(|e| e.to_string())?))
+        Ok(Self::from_reader(
+            summary_io::open(path).map_err(|e| e.to_string())?,
+        ))
     }
 }
 
@@ -2780,7 +2815,9 @@ impl SortedReader {
                 None => format!("{}: {what}", path.display()),
             })
         };
-        let mut lines = summary_io::open(path).map_err(|e| at(None, e.to_string()))?.lines();
+        let mut lines = summary_io::open(path)
+            .map_err(|e| at(None, e.to_string()))?
+            .lines();
         let first = match lines.next() {
             Some(Ok(l)) => l,
             Some(Err(e)) => return Err(at(Some(1), e.to_string())),
@@ -2824,7 +2861,11 @@ impl SortedReader {
         };
         let (key, summary, n) = parse_line_n(&l, &self.names).map_err(|e| self.at(e))?;
         if self.refuse_err && has_err(&summary, &self.names) {
-            return Err(JoinError(format!("{}: {}", self.path.display(), c19_text(self.number))));
+            return Err(JoinError(format!(
+                "{}: {}",
+                self.path.display(),
+                c19_text(self.number)
+            )));
         }
         if let Some(prev) = &self.last_key {
             match key.as_str().cmp(prev.as_str()) {
@@ -2938,7 +2979,11 @@ pub fn conf_join_cover(
     slice: &crate::conformance::slice::Slice,
 ) -> Result<CoverReport, JoinError> {
     let r = conf_join_merge_inner_with(imp, spec, None, false, Some(slice.clone()))?;
-    Ok(CoverReport { name: slice.name.clone(), slice: r.impl_lines, uncovered: r.uncovered.len() })
+    Ok(CoverReport {
+        name: slice.name.clone(),
+        slice: r.impl_lines,
+        uncovered: r.uncovered.len(),
+    })
 }
 
 fn conf_join_merge_inner(

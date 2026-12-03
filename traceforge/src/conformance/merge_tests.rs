@@ -274,10 +274,20 @@ fn agree(spec: &Path, imp: &Path, what: &str) -> (JoinReport, JoinReport) {
     // statistics are its stderr note (`merge_note`), the in-memory join has none.
     assert!(!ta.contains("merge: "), "conformance: SJ: {what}: {ta}");
     assert!(!tb.contains("merge: "), "conformance: SJ: {what}: {tb}");
-    assert!(a.merge_note().is_none(), "conformance: SJ: {what}: a note on the in-memory join");
+    assert!(
+        a.merge_note().is_none(),
+        "conformance: SJ: {what}: a note on the in-memory join"
+    );
     let m = b.merge.as_ref().expect("conformance: SJ: merge stats");
-    let note = format!("merge: spec_groups={} max_group_lines={}", m.spec_groups, m.max_group_lines);
-    assert_eq!(b.merge_note().as_deref(), Some(note.as_str()), "conformance: SJ: {what}: the stderr note");
+    let note = format!(
+        "merge: spec_groups={} max_group_lines={}",
+        m.spec_groups, m.max_group_lines
+    );
+    assert_eq!(
+        b.merge_note().as_deref(),
+        Some(note.as_str()),
+        "conformance: SJ: {what}: the stderr note"
+    );
     assert_eq!(ta, tb, "conformance: SJ: {what}: the text");
     assert_eq!(
         untimed(&a.measurements(0).to_string()),

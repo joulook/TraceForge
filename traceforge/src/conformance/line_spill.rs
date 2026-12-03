@@ -126,7 +126,9 @@ fn stale_chunks(dir: &Path) -> std::io::Result<Option<Vec<std::ffi::OsString>>> 
             return Ok(None);
         }
         let name = e.file_name();
-        let Some(text) = name.to_str() else { return Ok(None) };
+        let Some(text) = name.to_str() else {
+            return Ok(None);
+        };
         let text = text.strip_suffix(".tmp").unwrap_or(text);
         let ok = digits(text, 6)
             || (text.len() == 11
@@ -156,7 +158,10 @@ fn dir_id(_: &fs::Metadata) -> Option<(u64, u64)> {
 fn not_chunks(dir: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        format!("{} exists and is not a chunk directory left by an export; remove it", dir.display()),
+        format!(
+            "{} exists and is not a chunk directory left by an export; remove it",
+            dir.display()
+        ),
     )
 }
 
@@ -177,7 +182,11 @@ fn changed(dir: &Path) -> std::io::Error {
 /// symlink or another directory between a check and an unlink, is not detected (the
 /// user's own path, tampered with during the export; out of scope, as for the chunks
 /// themselves).
-fn remove_stale(dir: &Path, names: &[std::ffi::OsString], id: Option<(u64, u64)>) -> std::io::Result<()> {
+fn remove_stale(
+    dir: &Path,
+    names: &[std::ffi::OsString],
+    id: Option<(u64, u64)>,
+) -> std::io::Result<()> {
     for name in names {
         let m = fs::symlink_metadata(dir)?;
         if !m.is_dir() || dir_id(&m) != id {
@@ -254,7 +263,11 @@ impl LineSpill {
 
     pub(crate) fn add(&mut self, line: String, shape: u128) -> std::io::Result<Added> {
         match self.seen.entry(line_hash(&line)) {
-            Entry::Occupied(o) => Ok(if *o.get() == shape { Added::Seen } else { Added::Collision }),
+            Entry::Occupied(o) => Ok(if *o.get() == shape {
+                Added::Seen
+            } else {
+                Added::Collision
+            }),
             Entry::Vacant(v) => {
                 v.insert(shape);
                 self.bytes += line.len() + 1;
@@ -287,7 +300,11 @@ impl LineSpill {
         }
         w.finish()?;
         self.bytes = 0;
-        self.chunks.push(Chunk { path: p, lines, bytes });
+        self.chunks.push(Chunk {
+            path: p,
+            lines,
+            bytes,
+        });
         #[cfg(test)]
         {
             self.chunks_written += 1;
@@ -301,7 +318,9 @@ impl LineSpill {
     /// The chunk directory is removed when the spill is dropped, here or on any
     /// earlier failure.
     pub(crate) fn finish(mut self, path: &Path, header: &str) -> Result<usize, String> {
-        self.flush().map_err(|e| e.to_string()).and_then(|()| self.merge(path, header))
+        self.flush()
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.merge(path, header))
     }
 
     /// Merges at most `fan_in` chunks at a time: while there are more, groups of `fan_in` are
@@ -314,7 +333,8 @@ impl LineSpill {
             let mut next = Vec::with_capacity(level.len().div_ceil(self.fan_in));
             for (g, group) in level.chunks(self.fan_in).enumerate() {
                 let p = self.dir.join(format!("m{pass:03}-{g:06}"));
-                let mut w = ChunkWriter::create(&p, self.gz).map_err(|e| format!("{}: {e}", p.display()))?;
+                let mut w = ChunkWriter::create(&p, self.gz)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
                 merge_files(group, self.gz, &mut w)?;
                 w.finish().map_err(|e| format!("{}: {e}", p.display()))?;
                 for c in group {
@@ -322,7 +342,11 @@ impl LineSpill {
                 }
                 let lines = group.iter().map(|c| c.lines).sum();
                 let bytes = group.iter().map(|c| c.bytes).sum();
-                next.push(Chunk { path: p, lines, bytes });
+                next.push(Chunk {
+                    path: p,
+                    lines,
+                    bytes,
+                });
             }
             level = next;
             pass += 1;
@@ -369,23 +393,42 @@ fn merge_files<W: Write>(srcs: &[Chunk], gz: bool, w: &mut W) -> Result<usize, S
                 if gz { "gzip" } else { "plain" }
             ));
         }
-        if fs::metadata(c).map_err(|e| format!("{}: {e}", c.display()))?.len() == 0 {
-            return Err(format!("{}: an empty chunk (truncated or emptied: none is written empty)", c.display()));
+        if fs::metadata(c)
+            .map_err(|e| format!("{}: {e}", c.display()))?
+            .len()
+            == 0
+        {
+            return Err(format!(
+                "{}: an empty chunk (truncated or emptied: none is written empty)",
+                c.display()
+            ));
         }
-        readers.push(ChunkLines { r, lines: 0, bytes: 0 });
+        readers.push(ChunkLines {
+            r,
+            lines: 0,
+            bytes: 0,
+        });
     }
     let mut heap = BinaryHeap::new();
     for (i, r) in readers.iter_mut().enumerate() {
         if let Some(l) = r.next() {
-            heap.push(Reverse((l.map_err(|e| format!("{}: {e}", srcs[i].path.display()))?, i)));
+            heap.push(Reverse((
+                l.map_err(|e| format!("{}: {e}", srcs[i].path.display()))?,
+                i,
+            )));
         }
     }
     let mut n = 0usize;
     while let Some(Reverse((l, i))) = heap.pop() {
-        w.write_all(l.as_bytes()).and_then(|()| w.write_all(b"\n")).map_err(|e| e.to_string())?;
+        w.write_all(l.as_bytes())
+            .and_then(|()| w.write_all(b"\n"))
+            .map_err(|e| e.to_string())?;
         n += 1;
         if let Some(next) = readers[i].next() {
-            heap.push(Reverse((next.map_err(|e| format!("{}: {e}", srcs[i].path.display()))?, i)));
+            heap.push(Reverse((
+                next.map_err(|e| format!("{}: {e}", srcs[i].path.display()))?,
+                i,
+            )));
         }
     }
     for (c, r) in srcs.iter().zip(&readers) {
@@ -443,7 +486,11 @@ impl ChunkWriter {
     fn create(p: &Path, gz: bool) -> std::io::Result<Self> {
         let f = fs::File::create(p)?;
         Ok(if gz {
-            ChunkWriter::Gz(BufWriter::new(GzBuilder::new().mtime(0).write(f, Compression::new(CHUNK_GZIP_LEVEL))))
+            ChunkWriter::Gz(BufWriter::new(
+                GzBuilder::new()
+                    .mtime(0)
+                    .write(f, Compression::new(CHUNK_GZIP_LEVEL)),
+            ))
         } else {
             ChunkWriter::Plain(BufWriter::new(f))
         })
@@ -453,7 +500,11 @@ impl ChunkWriter {
     fn finish(self) -> std::io::Result<()> {
         match self {
             ChunkWriter::Plain(w) => w.into_inner().map_err(|e| e.into_error()).map(drop),
-            ChunkWriter::Gz(w) => w.into_inner().map_err(|e| e.into_error())?.finish().map(drop),
+            ChunkWriter::Gz(w) => w
+                .into_inner()
+                .map_err(|e| e.into_error())?
+                .finish()
+                .map(drop),
         }
     }
 }
