@@ -3103,6 +3103,62 @@ impl interchange::JoinReport {
         })
     }
 
+    /// The residual file of `conf-join --residual-out FILE`,
+    /// JSON lines, version 1. First a header
+    /// `{"format":"conf-join-residual","version":1,"spec":H,"impl":H,"mode":"merge"|"default","decide":B}`
+    /// (`H` = `{"tool","program","size","model","enumeration"}` of each file), then one record per
+    /// uncovered line in the text output's order,
+    /// `{"kind":"no-bucket"|"no-slot"|"not-found","line":L,"decide":"violation"|"false-alarm"|"unresolved"|null}`
+    /// (`L` the line as the text output prints it, a JSON object; `decide` null without `--decide`),
+    /// then `{"verdict":"conforms"|"violation"|"no verdict","counts":C}` with `C` =
+    /// `{"uncovered":N}`, plus `"violations"`, `"false_alarms"` and `"unresolved"` with `--decide`.
+    /// The records are exactly the text output's uncovered lines, and the verdict is its verdict.
+    pub fn write_residual<W: std::io::Write>(&self, mut w: W, merge: bool) -> std::io::Result<()> {
+        use interchange::{json_string, Verdict};
+        let head = |h: &interchange::FileHead| {
+            format!(
+                "{{\"tool\":{},\"program\":{},\"size\":{},\"model\":{},\"enumeration\":{}}}",
+                json_string(&h.tool),
+                json_string(&h.program),
+                json_string(&h.size),
+                json_string(&h.model),
+                json_string(h.enumeration.name())
+            )
+        };
+        writeln!(
+            w,
+            "{{\"format\":\"conf-join-residual\",\"version\":1,\"spec\":{},\"impl\":{},\"mode\":\"{}\",\"decide\":{}}}",
+            head(&self.spec),
+            head(&self.imp),
+            if merge { "merge" } else { "default" },
+            self.decide.is_some()
+        )?;
+        for (j, (class, line)) in self.uncovered.iter().enumerate() {
+            let decide = match self.decide.as_ref().and_then(|d| d.entries.get(j)) {
+                Some(e) => format!("\"{}\"", e.decision.outcome.word()),
+                None => "null".to_owned(),
+            };
+            writeln!(w, "{{\"kind\":\"{}\",\"line\":{line},\"decide\":{decide}}}", class.name())?;
+        }
+        let verdict = match self.verdict {
+            Verdict::Conforms => "conforms",
+            Verdict::Violation => "violation",
+            Verdict::NoVerdict => "no verdict",
+        };
+        let counts = match &self.decide {
+            Some(d) => format!(
+                "{{\"uncovered\":{},\"violations\":{},\"false_alarms\":{},\"unresolved\":{}}}",
+                self.uncovered.len(),
+                d.violations,
+                d.false_alarms,
+                d.unresolved
+            ),
+            None => format!("{{\"uncovered\":{}}}", self.uncovered.len()),
+        };
+        writeln!(w, "{{\"verdict\":\"{verdict}\",\"counts\":{counts}}}")?;
+        w.flush()
+    }
+
     /// `conf-join`'s stdout (J3-3): the two header lines, the verdict with its
     /// label, the uncovered count, then one `<class> <line>` per uncovered line.
     pub fn render(&self) -> String {

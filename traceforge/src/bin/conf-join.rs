@@ -32,7 +32,7 @@ conf-join: join two summary files and report the implementation's uncovered line
 usage: conf-join [--merge] [--decide [--decide-budget N]] [--no-pairing-check]
                  [--witness-dir D [--impl-graphs P] [--spec-graphs Q] [--witness-limit N|all]
                   [--witness-nearest N]]
-                 [--cover NAME=PRED]... [--require NAME]...
+                 [--cover NAME=PRED]... [--require NAME]... [--residual-out FILE]
                  spec.jsonl impl.jsonl
        conf-join --check-pairing [--merge] [--decide] spec.jsonl impl.jsonl
 
@@ -56,6 +56,8 @@ usage: conf-join [--merge] [--decide [--decide-budget N]] [--no-pairing-check]
                         P `s TAG` or `r TAG`, or with fields `TAG(F, ..)`, F `_`, an
                         integer, \"string\", true, false, null, `NAME` or `NAME(F, ..)`
   --require NAME        exit 1 when the slice NAME is not reached (a declared --cover)
+  --residual-out FILE   also write the uncovered lines as JSON lines (format conf-join-residual,
+                        version 1: a header, one record per uncovered line, the verdict and counts)
   --no-pairing-check    skip the pairing check that runs before every join
   --check-pairing       run only the pairing check and print one line per failed or
                         warned check, with its contract row (C2, C3, C4, C6, C10, C13,
@@ -129,6 +131,18 @@ fn main() -> ExitCode {
         eprintln!("conf-join: --require {r}: no --cover names it");
         return ExitCode::from(2);
     }
+    // `--residual-out FILE`.
+    let residual_out = match args.iter().position(|a| a == "--residual-out") {
+        None => None,
+        Some(i) if i + 1 < args.len() => {
+            args.remove(i);
+            Some(std::path::PathBuf::from(args.remove(i)))
+        }
+        Some(_) => {
+            eprintln!("conf-join: --residual-out takes a value");
+            return ExitCode::from(2);
+        }
+    };
     // `--witness-dir D` and its options (each takes one value).
     let mut take = |flag: &str| -> Result<Option<String>, String> {
         match args.iter().position(|a| a == flag) {
@@ -184,7 +198,7 @@ fn main() -> ExitCode {
     let (spec, imp) = (Path::new(spec), Path::new(imp));
     let pairing_opts = traceforge::conformance::PairingOpts { merge, decide };
     if check_only {
-        if no_check || budget_given || witness.is_some() || !covers.is_empty() {
+        if no_check || budget_given || witness.is_some() || !covers.is_empty() || residual_out.is_some() {
             eprintln!("conf-join: --check-pairing takes only --merge and --decide");
             return ExitCode::from(2);
         }
@@ -198,6 +212,18 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         };
+    }
+    // The residual file may not be an input (also through a link) or lie in the
+    // witness directory; checked before the join, so nothing is read and then overwritten.
+    if let Some(path) = &residual_out {
+        if let Err(e) = residual_collision(path, spec, imp, witness.as_ref().map(|o| o.dir.as_path())) {
+            eprintln!("conf-join: refused: --residual-out {}: {e}", path.display());
+            print!(
+                "{}",
+                traceforge::conformance::JoinReport::refused_measurements(started.elapsed().as_millis())
+            );
+            return ExitCode::from(2);
+        }
     }
     // The pairing check, before anything is compared: failures refuse the join,
     // warnings go to stderr. Without `decide`: Decide itself refuses a count
@@ -266,6 +292,34 @@ fn main() -> ExitCode {
             if let Some(note) = report.merge_note() {
                 eprintln!("conf-join: {note}");
             }
+            // The residual file is written to a temporary file beside it before the
+            // text report, and renamed into place only when the run ends unrefused; a refused run
+            // leaves the destination as it was. A write error refuses the run.
+            let staged = residual_out.as_ref().map(|p| staging_path(p));
+            let mut staging = Staging(None);
+            if let (Some(path), Some(tmp)) = (&residual_out, &staged) {
+                // Created exclusively: an existing file at the staging path (or a link there) is never
+                // written through or removed.
+                let created = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp);
+                let written = match created {
+                    Err(e) => Err(format!("creating the staging file {}: {e}", tmp.display())),
+                    Ok(f) => {
+                        staging.0 = Some(tmp.clone());
+                        report.write_residual(std::io::BufWriter::new(f), merge).map_err(|e| {
+                            let mut m = e.to_string();
+                            if let Some(c) = staging.remove() {
+                                m.push_str(&format!("; {c}"));
+                            }
+                            m
+                        })
+                    }
+                };
+                if let Err(e) = written {
+                    eprintln!("conf-join: refused: --residual-out {}: {e}", path.display());
+                    print!("{}", report.measurements(started.elapsed().as_millis()));
+                    return ExitCode::from(2);
+                }
+            }
             // Streamed, never held whole; a write error panics as `print!` did.
             report
                 .print_to(std::io::stdout().lock())
@@ -289,10 +343,27 @@ fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("conf-join: refused: --cover {}: {e}", c.name);
+                        // A refused run publishes no residual file.
+                        if let Some(c) = staging.remove() {
+                            eprintln!("conf-join: --residual-out: {c}");
+                        }
                         print!("{}", report.measurements(started.elapsed().as_millis()));
                         return ExitCode::from(2);
                     }
                 }
+            }
+            if let (Some(path), Some(tmp)) = (&residual_out, &staged) {
+                if let Err(e) = std::fs::rename(tmp, path) {
+                    let mut m = e.to_string();
+                    if let Some(c) = staging.remove() {
+                        m.push_str(&format!("; {c}"));
+                    }
+                    eprintln!("conf-join: refused: --residual-out {}: {m}", path.display());
+                    print!("{}", report.measurements(started.elapsed().as_millis()));
+                    return ExitCode::from(2);
+                }
+                // Published: nothing left to remove.
+                staging.0 = None;
             }
             print!("{}", report.measurements(started.elapsed().as_millis()));
             ExitCode::from(code)
@@ -308,4 +379,116 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The temporary file the residual is written to before it is renamed into place
+/// (beside the destination, so the rename stays on one file system).
+fn staging_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".conf-join-{}.tmp", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// The staging file this run created and has not published. It is removed when
+/// the guard is dropped, so an exit the explicit branches do not cover (a panic on a failed write
+/// to standard output, unwinding) leaves no staging file either.
+struct Staging(Option<std::path::PathBuf>);
+
+impl Staging {
+    /// Removes the staging file now; the error, as text, when that fails.
+    fn remove(&mut self) -> Option<String> {
+        let tmp = self.0.take()?;
+        std::fs::remove_file(&tmp)
+            .err()
+            .map(|c| format!("removing the staging file {}: {c}", tmp.display()))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+/// `p` (absolute) resolved component by component. While the path so far exists
+/// it is canonicalized (links followed, `..` through the file system). A component that is a link
+/// whose target does not exist (a dangling link) is replaced by its target, resolved the same way
+/// relative to the link's directory (at most 40 such links in a chain). From the first missing
+/// component on, `.` is dropped and `..` removes the previous component, after which existence is
+/// checked again.
+fn resolve_path(p: &Path, depth: u32) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    let mut exists = true;
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir if !exists => {
+                // Back over a missing component: the prefix left is the resolved one.
+                out.pop();
+                exists = out.exists();
+            }
+            _ => {
+                out.push(c.as_os_str());
+                if exists {
+                    match std::fs::canonicalize(&out) {
+                        Ok(r) => out = r,
+                        Err(_) => match std::fs::read_link(&out) {
+                            Ok(target) if depth < 40 => {
+                                let dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+                                out = resolve_path(&dir.join(target), depth + 1);
+                                exists = out.exists();
+                            }
+                            _ => exists = false,
+                        },
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Refuses a residual destination that is one of the inputs (by path after
+/// resolving links, or by device and inode for a hard link) or lies inside the witness directory.
+fn residual_collision(
+    path: &Path,
+    spec: &Path,
+    imp: &Path,
+    witness_dir: Option<&Path>,
+) -> Result<(), String> {
+    // The path made absolute against the working directory, then resolved (`resolve_path`).
+    let absolute = |p: &Path| -> std::path::PathBuf {
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+        };
+        resolve_path(&full, 0)
+    };
+    if path.is_dir() {
+        return Err("it is a directory".to_owned());
+    }
+    let dest = absolute(path);
+    for (what, input) in [("the specification", spec), ("the implementation", imp)] {
+        if absolute(input) == dest {
+            return Err(format!("it is {what} file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let (Ok(a), Ok(b)) = (std::fs::metadata(path), std::fs::metadata(input)) {
+                if a.dev() == b.dev() && a.ino() == b.ino() {
+                    return Err(format!("it is {what} file (a hard link)"));
+                }
+            }
+        }
+    }
+    if let Some(dir) = witness_dir {
+        if dest.starts_with(absolute(dir)) {
+            return Err("it lies inside the --witness-dir directory".to_owned());
+        }
+    }
+    Ok(())
 }
