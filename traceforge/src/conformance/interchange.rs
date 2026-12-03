@@ -505,25 +505,25 @@ fn render_dbg(
             out.push_str(&enc.join(","));
             out.push(']');
         }
-        DbgVal::Thread(n) => match {
+        DbgVal::Thread(n) => {
             THREAD_TOUCHED.with(|t| t.set(true));
-            threads.get(n)
-        } {
-            Some(ThreadName::Named(name)) => {
-                out.push_str(&json_string(name));
+            match threads.get(n) {
+                Some(ThreadName::Named(name)) => {
+                    out.push_str(&json_string(name));
+                }
+                Some(ThreadName::Unnamed) => {
+                    return Err(DbgError::Thread(format!("thread t{n} has no name")));
+                }
+                Some(ThreadName::Conflict(a, b)) => {
+                    return Err(DbgError::Thread(format!(
+                        "thread t{n} is named `{a}` in one graph and `{b}` in another"
+                    )));
+                }
+                None => {
+                    return Err(DbgError::Thread(format!("t{n} is not a thread of the run")));
+                }
             }
-            Some(ThreadName::Unnamed) => {
-                return Err(DbgError::Thread(format!("thread t{n} has no name")));
-            }
-            Some(ThreadName::Conflict(a, b)) => {
-                return Err(DbgError::Thread(format!(
-                    "thread t{n} is named `{a}` in one graph and `{b}` in another"
-                )));
-            }
-            None => {
-                return Err(DbgError::Thread(format!("t{n} is not a thread of the run")));
-            }
-        },
+        }
     }
     Ok(())
 }
