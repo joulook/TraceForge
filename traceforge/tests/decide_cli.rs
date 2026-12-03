@@ -110,26 +110,31 @@ fn row(counts: [u16; 4]) -> Value {
         "counts":counts})
 }
 
-fn stdout(out: &Output, code: i32) -> String {
+fn stdout(out: &Output, code: i32, merge: bool) -> String {
     assert_eq!(
         out.status.code(),
         Some(code),
         "conformance: decide: {:?}",
         out
     );
-    // `--merge`'s statistics line is on stderr (P5 amendment 1, Part B); nothing else may be.
+    // `--merge`'s statistics line is on stderr (P5 amendment 1, Part B): exactly one under
+    // `--merge`, and nothing else on stderr in either mode.
     assert!(
-        is_empty_or_merge_note(&String::from_utf8_lossy(&out.stderr)),
-        "conformance: decide: {:?}",
+        is_merge_note_exactly(&String::from_utf8_lossy(&out.stderr), merge),
+        "conformance: decide: merge={merge}: {:?}",
         out
     );
     String::from_utf8(out.stdout.clone()).unwrap()
 }
 
-/// Empty, or exactly one `conf-join: merge: spec_groups=N max_group_lines=M` line.
-fn is_empty_or_merge_note(stderr: &str) -> bool {
-    let Some(rest) = stderr.strip_prefix("conf-join: merge: spec_groups=") else {
+/// Under `merge`, exactly one `conf-join: merge: spec_groups=N max_group_lines=M` line (N and M
+/// decimal); without it, nothing.
+fn is_merge_note_exactly(stderr: &str, merge: bool) -> bool {
+    if !merge {
         return stderr.is_empty();
+    }
+    let Some(rest) = stderr.strip_prefix("conf-join: merge: spec_groups=") else {
+        return false;
     };
     let Some((groups, rest)) = rest.split_once(" max_group_lines=") else {
         return false;
@@ -170,8 +175,12 @@ fn decide_paths_agree_including_missing_bucket_and_signature() {
         (vec![row([0, 1, 0, 1])], missing_bucket, "no-bucket", 0),
     ];
     for (spec, imp, class, k) in cases {
-        let a = stdout(&f.run(false, &["--decide"], &spec, &[imp.clone()]), 1);
-        let b = stdout(&f.run(true, &["--decide"], &spec, &[imp]), 1);
+        let a = stdout(
+            &f.run(false, &["--decide"], &spec, &[imp.clone()]),
+            1,
+            false,
+        );
+        let b = stdout(&f.run(true, &["--decide"], &spec, &[imp]), 1, true);
         assert_eq!(decisions(&a), decisions(&b));
         for text in [&a, &b] {
             assert!(
@@ -206,6 +215,7 @@ fn decide_cli_preserves_exit_codes_including_all_false_alarms() {
                 &[row([0, 1, 0, 1])],
             ),
             0,
+            merge,
         );
         let text = stdout(
             &f.run(
@@ -215,6 +225,7 @@ fn decide_cli_preserves_exit_codes_including_all_false_alarms() {
                 &[row([0, 0, 0, 0])],
             ),
             1,
+            merge,
         );
         assert!(text.contains("decide_false_alarms: 1\n"));
         let out = f.run(merge, &["--decide"], &[json!({})], &[row([0, 0, 0, 0])]);
@@ -238,6 +249,7 @@ fn decide_budget_implies_decide_and_zero_renders_and_counts_unresolved() {
                     &[row([0, 0, 0, 0])],
                 ),
                 1,
+                merge,
             );
             assert!(
                 text.contains("  decide: unresolved k=2 k_min=2"),
@@ -281,6 +293,7 @@ fn decide_measurement_keys_preserve_legacy_order_and_append_exactly_seven() {
                 &[row([0, 0, 0, 1])],
             ),
             1,
+            merge,
         );
         let block = text.split_once("--- measurements\n").unwrap().1;
         let keys = block
@@ -300,7 +313,11 @@ fn decide_printed_witness_extends_candidate_and_breaks_every_reference() {
     let group = [[0, 2, 0, 1], [0, 1, 0, 2]];
     for merge in [false, true] {
         let spec = group.iter().map(|&c| row(c)).collect::<Vec<_>>();
-        let text = stdout(&f.run(merge, &["--decide"], &spec, &[row(candidate)]), 1);
+        let text = stdout(
+            &f.run(merge, &["--decide"], &spec, &[row(candidate)]),
+            1,
+            merge,
+        );
         let w = text
             .lines()
             .find_map(|l| l.strip_prefix("  witness: "))
@@ -451,7 +468,7 @@ fn decide_refuses_used_specification_count_in_both_modes() {
     let spec = [long_row(65536, 65536)];
     let imp = [long_row(65536, 0)];
     for merge in [false, true] {
-        let plain = stdout(&f.run(merge, &[], &spec, &imp), 1);
+        let plain = stdout(&f.run(merge, &[], &spec, &imp), 1, merge);
         assert!(plain.contains("uncovered_total: 7\n"), "conformance: total retained");
         count_refusal(&f, merge, &spec, &imp, "s.jsonl: line 2:");
     }
@@ -463,11 +480,11 @@ fn decide_candidate_count_boundary_in_both_modes() {
     let f = Fixture::new("candidate-count-boundary");
     for merge in [false, true] {
         let imp = [long_row(65535, 65535)];
-        let text = stdout(&f.run(merge, &["--decide"], &[], &imp), 1);
+        let text = stdout(&f.run(merge, &["--decide"], &[], &imp), 1, merge);
         assert!(text.contains("decide_violations: 1\n"), "conformance: 65535 decided");
         assert!(text.contains("  witness:"), "conformance: boundary witness");
         let imp = [long_row(65536, 65536)];
-        stdout(&f.run(merge, &[], &[], &imp), 1);
+        stdout(&f.run(merge, &[], &[], &imp), 1, merge);
         count_refusal(&f, merge, &[], &imp, "a normal-form line:");
         let mut spec = long_row(65536, 0);
         spec["counts"][0] = json!(1);
@@ -481,9 +498,15 @@ fn decide_unused_large_counts_are_not_refused_in_both_modes() {
     let f = Fixture::new("unused-counts");
     let large = long_row(65536, 65536);
     for merge in [false, true] {
-        stdout(&f.run(merge, &[], &[large.clone()], &[large.clone()]), 0);
+        stdout(
+            &f.run(merge, &[], &[large.clone()], &[large.clone()]),
+            0,
+            merge,
+        );
         let text = stdout(
-            &f.run(merge, &["--decide"], &[large.clone()], &[large.clone()]), 0,
+            &f.run(merge, &["--decide"], &[large.clone()], &[large.clone()]),
+            0,
+            merge,
         );
         assert!(text.contains("decide_uncovered: 0\n"), "conformance: covered large row");
         // These groups straddle the small miss, exercising both load and drain.
@@ -496,7 +519,7 @@ fn decide_unused_large_counts_are_not_refused_in_both_modes() {
         let after = large.clone();
         let spec = [before, after, row([0, 1, 0, 1])];
         let imp = [row([0, 0, 0, 1])];
-        let text = stdout(&f.run(merge, &["--decide"], &spec, &imp), 1);
+        let text = stdout(&f.run(merge, &["--decide"], &spec, &imp), 1, merge);
         assert!(text.contains("decide_violations: 1\n"), "conformance: unused groups");
     }
 }
@@ -508,7 +531,7 @@ fn decide_long_words_with_small_used_counts_are_decided() {
     for merge in [false, true] {
         let spec = [long_row(65537, 65535)];
         let imp = [long_row(65537, 65534)];
-        let text = stdout(&f.run(merge, &["--decide"], &spec, &imp), 1);
+        let text = stdout(&f.run(merge, &["--decide"], &spec, &imp), 1, merge);
         assert!(text.contains("decide_violations: 1\n"), "conformance: small used counts");
         assert!(text.contains("uncovered_total: 7\n"), "conformance: decided total retained");
         let witness = text.lines().find(|l| l.starts_with("  witness:"))
