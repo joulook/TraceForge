@@ -140,14 +140,18 @@ fn conformance_sources() -> Vec<(String, String)> {
 /// The test modules. They are `#[cfg(test)]`, so nothing they print is in a
 /// user's output at all, which is why they are out of criterion 1's domain
 /// rather than allowlisted within it.
-const TEST_ONLY_FILES: [&str; 15] = [
+const TEST_ONLY_FILES: [&str; 20] = [
     "adversarial.rs",
     "bench.rs",
+    "dbg_cache_tests.rs",
     "differential.rs",
     "differential_smoke.rs",
     "demo.rs",
+    "export_p_stream_tests.rs",
+    "export_progress_tests.rs",
     "gate_tests.rs",
     "generator.rs",
+    "line_spill_tests.rs",
     // §11.6's oracle and its examples. Both are `#[cfg(test)]` and neither is
     // reachable from the public API (S6 criterion 17), so they are test-only
     // in the same sense as the rest of this list.
@@ -155,6 +159,8 @@ const TEST_ONLY_FILES: [&str; 15] = [
     "oracle_tests.rs",
     "paper_examples.rs",
     "refinement_suite.rs",
+    // `sig.rs`'s `#[cfg(test)] mod registry_tests;` (the value-hash registry).
+    "registry_tests.rs",
     "s5_harden.rs",
     "s5_tests.rs",
     "testing.rs",
@@ -192,6 +198,19 @@ const TEST_ONLY_FILES: [&str; 15] = [
 fn c1_no_user_facing_emission_outside_the_rendering_module() {
     const ALLOWED_DISPLAY: [(&str, &str); 2] =
         [("obs.rs", "ObsError"), ("ctx.rs", "VisibleThreadError")];
+    // The export's progress line (`export --progress`), written to stderr while the
+    // specification runs: the approved behaviour of its commit, outside the report by design
+    // (the report is printed after the run, and the line must appear during it). Each entry is
+    // the file and the text of the line that holds the macro; an entry that matches no line is
+    // stale and fails the test.
+    const ALLOWED_EMISSION: [(&str, &str); 2] = [
+        ("interchange.rs", "Some(sp) => eprintln!("),
+        (
+            "interchange.rs",
+            "None => eprintln!(\"export: {completions} completions, {} distinct summaries\", index.len()),",
+        ),
+    ];
+    let mut emission_used = [false; ALLOWED_EMISSION.len()];
 
     let mut offences: Vec<String> = Vec::new();
     for (name, body) in conformance_sources() {
@@ -201,6 +220,13 @@ fn c1_no_user_facing_emission_outside_the_rendering_module() {
         for (n, line) in body.lines().enumerate() {
             let trimmed = line.trim_start();
             if trimmed.starts_with("//") || trimmed.starts_with("///") {
+                continue;
+            }
+            if let Some(k) = ALLOWED_EMISSION
+                .iter()
+                .position(|(f, l)| *f == name && trimmed == *l)
+            {
+                emission_used[k] = true;
                 continue;
             }
             for macro_name in ["println!", "eprintln!", "print!", "eprint!"] {
@@ -223,6 +249,13 @@ fn c1_no_user_facing_emission_outside_the_rendering_module() {
         "user-facing emission outside `report.rs` and off the allowlist:\n  {}",
         offences.join("\n  ")
     );
+    for (k, used) in emission_used.iter().enumerate() {
+        assert!(
+            *used,
+            "conformance: s5: a stale emission allowlist entry: {:?}",
+            ALLOWED_EMISSION[k]
+        );
+    }
 }
 
 /// **Obligation 3**: panic text is in the domain, and it is checkable.
@@ -251,7 +284,7 @@ fn c1_no_user_facing_emission_outside_the_rendering_module() {
 ///
 /// All are outside S5's write scope, so they are reported rather than repaired
 /// — finding **F-1**.
-const PANIC_ALLOWLIST: [&str; 5] = [
+const PANIC_ALLOWLIST: [&str; 6] = [
     // `obs.rs`, `visible_events`' non-send `unreachable!`.
     "receive at {pos} reads from a {other}, not a send",
     // `morphism.rs`, `CompleteExecution::assume_finished_at_gate`'s `.expect`.
@@ -272,6 +305,10 @@ const PANIC_ALLOWLIST: [&str; 5] = [
     "probe: a choice point was recorded while an earlier park was still",
     // `prober.rs`, `probe_from`'s park-outlives-the-probe assertion.
     "probe ended with an unconsumed park",
+    // `line_spill.rs`, `LineSpill::set_fan_in`'s argument check. The setter is
+    // `#[cfg(test)]` (tests set a small fan-in), so the text reaches no user; it
+    // names its module (`line spill`), not the engine prefix.
+    "line spill: a fan-in of at least 2",
 ];
 
 /// The macro forms whose message a user can read, with **which argument the
