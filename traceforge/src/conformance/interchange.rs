@@ -1285,16 +1285,34 @@ where
             }
             let t = Instant::now();
             let s = CompactSummary::at_completion(g, &visible, "specification");
-            if let Err(e) = check_payloads(&s.sig, g, &visible, &roles) {
-                payload_refusal.borrow_mut().get_or_insert(e);
-            }
             let mut st = state.borrow_mut();
+            let streaming = spill.borrow().is_some();
+            // Without `--stream` the lines are rendered at the end,
+            // without this execution, so its payloads are checked now.
+            if !streaming {
+                if let Err(e) = check_payloads(&s.sig, g, &visible, &roles) {
+                    payload_refusal.borrow_mut().get_or_insert(e);
+                }
+            }
             let new = if let Some(sp) = spill.borrow_mut().as_mut() {
                 // `--stream`: the graph's own names first, then the line; a line that reads a
                 // thread's name goes to the index and is rendered at the end.
                 record_thread_names(g, &mut st.1);
                 THREAD_TOUCHED.with(|t| t.set(false));
-                let r = line_of(&s.sig, &s.ord, &names, &|v| encode_generic(v, &st.1));
+                // The line encoded with this execution's payload check.
+                // An `Ok` line equals the unchecked encoding (the check only refuses) and says that
+                // every payload passed. On any error the separate check and the unchecked encoding
+                // run as before, so the refusals recorded and their order are unchanged.
+                let mut r = line_of(&s.sig, &s.ord, &names, &|v| {
+                    encode_declared(v, &st.1, Some((g, &roles)))
+                });
+                if r.is_err() {
+                    if let Err(e) = check_payloads(&s.sig, g, &visible, &roles) {
+                        payload_refusal.borrow_mut().get_or_insert(e);
+                    }
+                    THREAD_TOUCHED.with(|t| t.set(false));
+                    r = line_of(&s.sig, &s.ord, &names, &|v| encode_generic(v, &st.1));
+                }
                 if THREAD_TOUCHED.with(|t| t.get()) {
                     st.0.insert(&s);
                 } else {
