@@ -622,9 +622,11 @@ fn check_payload(v: &DbgVal, g: &ExecutionGraph, roles: &[String]) -> Result<(),
 
 /// Sequential export validates before deduplication loses the execution context.
 /// It does not render values or lines; legacy encoding errors remain deferred.
-fn check_payloads(
+/// Of an execution's payload faults, the one with the smallest [`FaultKey`].
+pub(crate) fn payload_fault(
     sig: &Sig, g: &ExecutionGraph, visible: &[String], roles: &[String],
-) -> Result<(), ExportError> {
+) -> Option<(FaultKey, ExportError)> {
+    let mut least: Option<(FaultKey, ExportError)> = None;
     for name in visible {
         for obs in sig.word(name) {
             let v = match obs {
@@ -633,18 +635,219 @@ fn check_payloads(
             };
             let text = format!("{:?}", &*v.val);
             if let Ok(parsed) = parse_dbg(&text) {
-                {
-                    if let Err(DbgError::PayloadThread(reason)) = check_payload(&parsed, g, roles) {
-                        return Err(ExportError::PayloadThread {
-                            type_name: v.type_name.clone(),
-                            reason,
-                        });
-                    }
+                if let Err(DbgError::PayloadThread(reason)) = check_payload(&parsed, g, roles) {
+                    let e = ExportError::PayloadThread {
+                        type_name: v.type_name.clone(),
+                        reason,
+                    };
+                    keep_least(&mut least, FaultKey::of_value(v, &e, name), e);
                 }
             }
         }
     }
-    Ok(())
+    least
+}
+
+// ----------------------------------------------------------- the reported fault --
+
+/// Where a fault sits, the order among faults of one kind: the offending value's `Debug`
+/// rendering (its "line"; a collision's own line), the byte offset where parsing stopped
+/// (`Unparsed`; 0 otherwise), then the name of the visible thread whose observation holds the
+/// value ("" for a collision). Compared field by field, so the order is total.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FaultKey {
+    line: String,
+    column: usize,
+    thread: String,
+}
+
+impl FaultKey {
+    /// The key of an encoding or payload fault of value `v`, observed by `thread`.
+    pub(crate) fn of_value(v: &Val, e: &ExportError, thread: &str) -> Self {
+        let (line, column) = match e {
+            ExportError::Unparsed { rendering, at, .. } => (rendering.clone(), *at),
+            ExportError::Refused { rendering, .. } => (rendering.clone(), 0),
+            _ => (format!("{:?}", &*v.val), 0),
+        };
+        FaultKey {
+            line,
+            column,
+            thread: thread.to_owned(),
+        }
+    }
+
+    /// The key of a collision: its line.
+    pub(crate) fn of_line(line: &str) -> Self {
+        FaultKey {
+            line: line.to_owned(),
+            column: 0,
+            thread: String::new(),
+        }
+    }
+}
+
+/// Keeps in `least` the fault with the smaller key; equal keys keep the smaller refusal text, so
+/// the choice never depends on the order the faults are met.
+fn keep_least(least: &mut Option<(FaultKey, ExportError)>, key: FaultKey, e: ExportError) {
+    let smaller = match least {
+        None => true,
+        Some((k, old)) => match key.cmp(k) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => e.to_string() < old.to_string(),
+        },
+    };
+    if smaller {
+        *least = Some((key, e));
+    }
+}
+
+/// The kinds of fault an export collects over its run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaultKind {
+    /// A value that does not encode, in a line that reads no thread's name.
+    Encoding,
+    /// A value that does not encode, in a line that reads a thread's name (`--stream` renders
+    /// such lines at the end, with the run's names).
+    NamedEncoding,
+    /// Two entries rendering one line.
+    Collision,
+    /// A visible payload naming a thread its declaration does not allow.
+    Payload,
+}
+
+/// Per kind, the least fault met so far. Every export path (sequential, partitioned; in memory,
+/// `--stream`) collects into one and reports [`FaultSet::resolve`]: the kind first by the
+/// sequential export's precedence for the mode, then the least key. So the refusal does not
+/// depend on the exploration order, the thread count or the partition.
+#[derive(Default)]
+pub(crate) struct FaultSet {
+    encoding: Option<(FaultKey, ExportError)>,
+    named_encoding: Option<(FaultKey, ExportError)>,
+    collision: Option<(FaultKey, ExportError)>,
+    payload: Option<(FaultKey, ExportError)>,
+}
+
+impl FaultSet {
+    fn slot(&mut self, kind: FaultKind) -> &mut Option<(FaultKey, ExportError)> {
+        match kind {
+            FaultKind::Encoding => &mut self.encoding,
+            FaultKind::NamedEncoding => &mut self.named_encoding,
+            FaultKind::Collision => &mut self.collision,
+            FaultKind::Payload => &mut self.payload,
+        }
+    }
+
+    pub(crate) fn add(&mut self, kind: FaultKind, key: FaultKey, e: ExportError) {
+        keep_least(self.slot(kind), key, e);
+    }
+
+    /// A collision of `line`.
+    pub(crate) fn add_collision(&mut self, line: String) {
+        self.add(
+            FaultKind::Collision,
+            FaultKey::of_line(&line),
+            ExportError::Collision { line },
+        );
+    }
+
+    pub(crate) fn merge(&mut self, other: FaultSet) {
+        for (kind, f) in [
+            (FaultKind::Encoding, other.encoding),
+            (FaultKind::NamedEncoding, other.named_encoding),
+            (FaultKind::Collision, other.collision),
+            (FaultKind::Payload, other.payload),
+        ] {
+            if let Some((k, e)) = f {
+                self.add(kind, k, e);
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.encoding.is_none()
+            && self.named_encoding.is_none()
+            && self.collision.is_none()
+            && self.payload.is_none()
+    }
+
+    /// The fault the export reports. The kinds, highest first:
+    /// - `--stream`: an encoding fault in a line that reads no thread's name, a collision, an
+    ///   encoding fault in a line that reads one, a payload fault;
+    /// - in memory: an encoding fault (either), a payload fault, a collision.
+    ///
+    /// Within the kind (in memory, within both encoding kinds together), the least key.
+    pub(crate) fn resolve(self, stream: bool) -> Option<ExportError> {
+        let FaultSet {
+            encoding,
+            named_encoding,
+            collision,
+            payload,
+        } = self;
+        let order = if stream {
+            vec![encoding, collision, named_encoding, payload]
+        } else {
+            let mut enc = encoding;
+            if let Some((k, e)) = named_encoding {
+                keep_least(&mut enc, k, e);
+            }
+            vec![enc, payload, collision]
+        };
+        order.into_iter().flatten().next().map(|(_, e)| e)
+    }
+}
+
+/// [`line_of`], except that every value is encoded and, if any fails, the failure with the least
+/// [`FaultKey`] is returned (with `line_of`, the first in the line's order); boxed, as it is large.
+pub(crate) fn line_of_keyed(
+    sig: &Sig,
+    ord: &OrdCounts,
+    names: &[String],
+    enc: &dyn Fn(&Val) -> Result<String, ExportError>,
+) -> Result<String, Box<(FaultKey, ExportError)>> {
+    let mut least: Option<(FaultKey, ExportError)> = None;
+    let mut statuses = Vec::with_capacity(names.len());
+    let mut words = Vec::with_capacity(names.len());
+    for n in names {
+        statuses.push(
+            sig.status(n)
+                .expect("conformance: a summary has a status per declared name"),
+        );
+        let mut w = Vec::with_capacity(sig.word(n).len());
+        for o in sig.word(n) {
+            let v = match o {
+                Obs::Send(v) | Obs::Recv(Some(v)) => v,
+                Obs::Recv(None) => {
+                    w.push(ObsText::Recv(None));
+                    continue;
+                }
+            };
+            match enc(v) {
+                Ok(t) => w.push(match o {
+                    Obs::Send(_) => ObsText::Send(t),
+                    _ => ObsText::Recv(Some(t)),
+                }),
+                Err(e) => keep_least(&mut least, FaultKey::of_value(v, &e, n), e),
+            }
+        }
+        words.push(w);
+    }
+    if let Some(f) = least {
+        return Err(Box::new(f));
+    }
+    let counts: Vec<u32> = match ord {
+        OrdCounts::U8(c) => c.iter().map(|&x| u32::from(x)).collect(),
+        OrdCounts::U16(c) => c.iter().map(|&x| u32::from(x)).collect(),
+        OrdCounts::U32(c) => c.clone(),
+    };
+    Ok(render_line(names, &statuses, &words, &counts))
+}
+
+/// Whether encoding with `f` read a thread's name (the flag `--stream` defers a line by).
+pub(crate) fn reads_thread_name<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    THREAD_TOUCHED.with(|t| t.set(false));
+    let r = f();
+    (r, THREAD_TOUCHED.with(|t| t.get()))
 }
 
 /// `G1`: a value's canonical bytes from its derived `Debug` rendering (G1-1);
@@ -1233,14 +1436,15 @@ where
         Shape::default(),
     )));
     let refusal = Rc::new(RefCell::new(None));
-    let payload_refusal = Rc::new(RefCell::new(None));
+    // Every encoding, collision and payload fault of the run, the least per kind;
+    // reported after the run by the mode's precedence (`FaultSet::resolve`).
+    let faults: Rc<RefCell<FaultSet>> = Rc::new(RefCell::new(FaultSet::default()));
     if stream && store.borrow().is_some() {
         return Err(ExportError::Io(
             "--stream does not write a graph store".to_owned(),
         ));
     }
-    // `--stream`: the spill, and the first encoding error met (reported after the run, before
-    // the payload refusals, as the in-memory export's encoding errors are).
+    // `--stream`: the spill.
     let spill = Rc::new(RefCell::new(if stream {
         #[cfg(test)]
         let chunk_bytes = seams.chunk_bytes.unwrap_or(super::line_spill::CHUNK_BYTES);
@@ -1253,7 +1457,6 @@ where
     } else {
         None
     }));
-    let stream_refusal: Rc<RefCell<Option<ExportError>>> = Rc::new(RefCell::new(None));
     let path_text = path.display().to_string();
     // B9: (executions with a failed assertion outside main only, executions with one in main).
     let asserts = Rc::new(std::cell::Cell::new((0usize, 0usize)));
@@ -1263,9 +1466,8 @@ where
     let progress_every = export_progress_interval(cc.config.progress_report);
     let sink: CompletionSink = {
         let refusal = Rc::clone(&refusal);
-        let payload_refusal = Rc::clone(&payload_refusal);
+        let faults = Rc::clone(&faults);
         let spill = Rc::clone(&spill);
-        let stream_refusal = Rc::clone(&stream_refusal);
         let asserts = Rc::clone(&asserts);
 
         let line_bytes = Rc::clone(&line_bytes);
@@ -1314,30 +1516,32 @@ where
             // Without `--stream` the lines are rendered at the end,
             // without this execution, so its payloads are checked now.
             if !streaming {
-                if let Err(e) = check_payloads(&s.sig, g, &visible, &roles) {
-                    payload_refusal.borrow_mut().get_or_insert(e);
+                if let Some((k, e)) = payload_fault(&s.sig, g, &visible, &roles) {
+                    faults.borrow_mut().add(FaultKind::Payload, k, e);
                 }
             }
             let new = if let Some(sp) = spill.borrow_mut().as_mut() {
                 // `--stream`: the graph's own names first, then the line; a line that reads a
                 // thread's name goes to the index and is rendered at the end.
                 record_thread_names(g, &mut st.1);
-                THREAD_TOUCHED.with(|t| t.set(false));
                 // The line encoded with this execution's payload check.
                 // An `Ok` line equals the unchecked encoding (the check only refuses) and says that
-                // every payload passed. On any error the separate check and the unchecked encoding
-                // run as before, so the refusals recorded and their order are unchanged.
-                let mut r = line_of(&s.sig, &s.ord, &names, &|v| {
-                    encode_declared(v, &st.1, Some((g, &roles)))
+                // every payload passed. On any error the payload faults are collected and the
+                // line is encoded unchecked, every value of it (its least fault).
+                let (mut r, mut touched) = reads_thread_name(|| {
+                    line_of_keyed(&s.sig, &s.ord, &names, &|v| {
+                        encode_declared(v, &st.1, Some((g, &roles)))
+                    })
                 });
                 if r.is_err() {
-                    if let Err(e) = check_payloads(&s.sig, g, &visible, &roles) {
-                        payload_refusal.borrow_mut().get_or_insert(e);
+                    if let Some((k, e)) = payload_fault(&s.sig, g, &visible, &roles) {
+                        faults.borrow_mut().add(FaultKind::Payload, k, e);
                     }
-                    THREAD_TOUCHED.with(|t| t.set(false));
-                    r = line_of(&s.sig, &s.ord, &names, &|v| encode_generic(v, &st.1));
+                    (r, touched) = reads_thread_name(|| {
+                        line_of_keyed(&s.sig, &s.ord, &names, &|v| encode_generic(v, &st.1))
+                    });
                 }
-                if THREAD_TOUCHED.with(|t| t.get()) {
+                if touched {
                     st.0.insert(&s);
                 } else {
                     match r {
@@ -1350,9 +1554,7 @@ where
                                 }
                                 Ok(super::line_spill::Added::Seen) => {}
                                 Ok(super::line_spill::Added::Collision) => {
-                                    stream_refusal
-                                        .borrow_mut()
-                                        .get_or_insert(ExportError::Collision { line });
+                                    faults.borrow_mut().add_collision(line);
                                 }
                                 Err(e) => {
                                     *refusal.borrow_mut() =
@@ -1361,8 +1563,9 @@ where
                                 }
                             }
                         }
-                        Err(e) => {
-                            stream_refusal.borrow_mut().get_or_insert(e);
+                        Err(f) => {
+                            let (k, e) = *f;
+                            faults.borrow_mut().add(FaultKind::Encoding, k, e);
                         }
                     }
                 }
@@ -1456,25 +1659,28 @@ where
         header_line(header, &names, &roles, model)
     };
     if let Some(sp) = spill.borrow_mut().take() {
-        // `--stream`: the first encoding error or collision met; then the deferred lines (those
-        // reading a thread's name), rendered with the run's names; the payload refusals; the merge.
-        if let Some(e) = stream_refusal.borrow_mut().take() {
-            return Err(e);
-        }
+        // `--stream`: the deferred lines (those reading a thread's name), rendered with the
+        // run's names; then the run's least fault by the stream's precedence; the merge.
         let mut sp = sp;
+        let mut faults = std::mem::take(&mut *faults.borrow_mut());
         for (_, sig, _, ord) in index.entries() {
-            let line = line_of(sig, ord, &names, &|v| encode_generic(v, threads))?;
+            let line = match line_of_keyed(sig, ord, &names, &|v| encode_generic(v, threads)) {
+                Ok(line) => line,
+                Err(f) => {
+                    let (k, e) = *f;
+                    faults.add(FaultKind::NamedEncoding, k, e);
+                    continue;
+                }
+            };
             let len = line.len();
             match sp.add(line.clone(), sig.hash128()) {
                 Ok(super::line_spill::Added::New) => shape.add_summary_bytes(len),
                 Ok(super::line_spill::Added::Seen) => {}
-                Ok(super::line_spill::Added::Collision) => {
-                    return Err(ExportError::Collision { line })
-                }
+                Ok(super::line_spill::Added::Collision) => faults.add_collision(line),
                 Err(e) => return Err(ExportError::Io(format!("{}: {e}", path.display()))),
             }
         }
-        if let Some(e) = payload_refusal.borrow_mut().take() {
+        if let Some(e) = faults.resolve(true) {
             return Err(e);
         }
         #[cfg(test)]
@@ -1499,22 +1705,31 @@ where
         return Ok((stats, text, Vec::new()));
     }
     let mut sorted: Vec<String> = Vec::with_capacity(index.stats().entries);
+    let mut faults = std::mem::take(&mut *faults.borrow_mut());
     for (_, sig, _, ord) in index.entries() {
-        let line = line_of(sig, ord, &names, &|v| encode_generic(v, threads))?;
-        shape.add_summary_bytes(line.len());
-        sorted.push(line);
-    }
-    // Preserve legacy encoding errors, including conflicts learned later in the run.
-    if let Some(e) = payload_refusal.borrow_mut().take() {
-        return Err(e);
+        match line_of_keyed(sig, ord, &names, &|v| encode_generic(v, threads)) {
+            Ok(line) => {
+                shape.add_summary_bytes(line.len());
+                sorted.push(line);
+            }
+            // Every line is rendered here, with the run's names: one encoding kind.
+            Err(f) => {
+                let (k, e) = *f;
+                faults.add(FaultKind::Encoding, k, e);
+            }
+        }
     }
     // `SORTED-JOIN`: the lines in byte order, as `export --threads N` writes
     // them, so `conf-join --merge` can read either file as a sorted stream. Two
     // entries rendering one line (P3's collision) are adjacent after the sort,
-    // so the refusal needs no set of the lines.
+    // so the refusal needs no set of the lines; the least such line is the first.
     sorted.sort_unstable();
     if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
-        return Err(ExportError::Collision { line: w[0].clone() });
+        faults.add_collision(w[0].clone());
+    }
+    // Encoding faults (conflicts learned late in the run included), then payload, then collision.
+    if let Some(e) = faults.resolve(false) {
+        return Err(e);
     }
     let lines = sorted.len();
     // The export seam sits just before the write, so a timer that stops before

@@ -192,6 +192,17 @@ Stable subcommands:
       default with --graphs and in parallel); sequentially it also refuses two unequal
       summaries of one shape that render alike, which neither the stream nor the parallel
       export can see.
+      When a run has several values or lines the export refuses, it reports one, chosen
+      first by kind (--stream: a value that does not encode in a line that names no thread,
+      two summaries rendering one line, a value that does not encode in a line that names a
+      thread, a payload naming a thread its declaration does not allow (undeclared or a
+      daemon); in memory: a value that does not encode, such a payload, two summaries
+      rendering one line), then by the least key: the value's rendering (a collision: its
+      line), the byte offset where parsing stopped (0 for other faults), the name of the
+      visible thread whose observation holds the value (none for a collision), and on equal
+      keys the smaller refusal text. The sequential and parallel exports report the same one
+      when they meet the same faults; they still differ where the parallel export names
+      threads per execution (a thread numbered differently across executions).
       --assertions-as-err (export impl, count impl, online): a failed traceforge::assert in a
       thread other than main is summarised with status `err` (the other threads run on); the
       run prints `assertions: N execution(s) had a failed assertion`, and export and count

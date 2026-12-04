@@ -20,10 +20,12 @@
 //!   (undeclared): the payload check refuses it as a daemon (`thread tN is a daemon`).
 //! - `float-tid` / `tid-float`: `v` sends `1.5f64` and the id of `h`, in either order: the float's
 //!   encoding refusal wins over the payload refusal, in both modes.
-//! - `two-visible`: visible `v`, `a` (in that order, not sorted); `a` sends the id of `h1`, `v`
-//!   the id of `h2`: the payload refusal names `h2` (the check walks the visible list in its
-//!   order; the line encodes `a` first).
-//! - `two-in-word`: `v` sends the ids of `h2` then `h1`: names `h2`.
+//! - `two-visible`: visible `v`, `a` (in that order, not sorted); `a` sends the id of `h1` (t1), `v`
+//!   the id of `h2` (t2): the payload refusal names `h1`, the least key (the
+//!   value's rendering `ThreadId { opaque_id: 1 }` before `...: 2 }`), not the first in visible
+//!   order (`h2`, the earlier rule).
+//! - `two-in-word`: `v` sends the ids of `h2` then `h1`: names `h1` (the least rendering, not the
+//!   first in the word).
 //! - `pay-coll-sep`: by a 3-way choice `v` sends the id of `h`, or `1i32`, or `1u32` (the two
 //!   integers render one line of two shapes): `--stream` refuses the collision (met during the
 //!   run, before the payload refusal is reported); in memory the payload refusal comes first.
@@ -324,22 +326,27 @@ fn encoding_refusal_wins_over_payload_refusal_in_either_order() {
     }
 }
 
+// Of two payload faults, the one with the least key (the value's `Debug`
+// rendering) is reported, in every mode: `h1` (t1) before `h2` (t2), whatever the visible order
+// or the order in the word.
 #[test]
-fn the_named_value_follows_the_visible_order_then_the_word() {
+fn the_named_value_is_the_least_rendering() {
     let d = dir();
     for v in ["two-visible", "two-in-word"] {
-        for mode in ["stream", "mem"] {
+        let mut lines = Vec::new();
+        for mode in ["stream", "mem", "threads4"] {
             let e = export(&d, v, mode);
             assert_ne!(e.code, 0, "{v} {mode}");
             assert!(
                 e.text
-                    .contains("named `h2` is not declared payload-nameable"),
+                    .contains("thread t1 named `h1` is not declared payload-nameable"),
                 "{v} {mode}: {}",
                 refusal_line(&e)
             );
-            assert!(!e.text.contains("`h1`"), "{v} {mode}: {}", e.text);
+            assert!(!e.text.contains("`h2`"), "{v} {mode}: {}", e.text);
+            lines.push(refusal_line(&e).to_owned());
         }
-        let _ = export(&d, v, "threads4");
+        assert!(lines.windows(2).all(|w| w[0] == w[1]), "{v}: {lines:?}");
     }
 }
 

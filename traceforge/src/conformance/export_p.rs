@@ -38,8 +38,9 @@ use crate::conformance::compact::{CompactSummary, SigHash};
 use crate::conformance::config::{ConfConfig, IndexKind};
 use crate::conformance::ctx::{ConfCtx, ConfMode, DiagnosticReason, SinkVerdict};
 use crate::conformance::interchange::{
-    encode_declared, header_line, line_of, model_name, record_thread_names,
-    ExportError, ExportHeader, ExportStats, ThreadNames,
+    encode_declared, encode_generic, header_line, line_of_keyed, model_name, payload_fault,
+    reads_thread_name, record_thread_names, ExportError, ExportHeader, ExportStats, FaultKind,
+    FaultSet, ThreadNames,
 };
 use crate::conformance::measure::Shape;
 use crate::conformance::summary_io::{gz_by_name, SummaryWriter};
@@ -126,8 +127,12 @@ struct Shared {
     #[cfg(test)]
     spill_adds: std::sync::atomic::AtomicUsize,
     acc: Mutex<Acc>,
-    /// The first refusal; the only thing that cancels the token outside a test.
+    /// The first refusal that stops the run (a role check, an I/O error); the only thing that
+    /// cancels the token outside a test.
     first: Mutex<Option<ExportError>>,
+    /// The encoding, collision and payload faults, the least per kind; they do not stop
+    /// the run, and the sequential export's precedence picks the one reported.
+    faults: Mutex<FaultSet>,
     cancel: Arc<CancelToken>,
     #[cfg(test)]
     completions: std::sync::atomic::AtomicUsize,
@@ -144,9 +149,18 @@ impl Shared {
         self.cancel.cancel();
     }
 
+    fn fault(&self, f: FaultSet) {
+        if !f.is_empty() {
+            self.faults
+                .lock()
+                .expect("conformance: export-p's faults")
+                .merge(f);
+        }
+    }
+
     /// By move, under one lock; a line already there keeps its record.
     fn flush(&self, lines: HashMap<String, Record>) {
-        let mut collision = None;
+        let mut collisions = FaultSet::default();
         let mut io = None;
         {
             let mut merged = self.merged.lock().expect("conformance: export-p's lines");
@@ -158,8 +172,8 @@ impl Shared {
                                 e.insert(r);
                             }
                             Entry::Occupied(e) => {
-                                if e.get().hash != r.hash && collision.is_none() {
-                                    collision = Some(e.key().clone());
+                                if e.get().hash != r.hash {
+                                    collisions.add_collision(e.key().clone());
                                 }
                             }
                         }
@@ -188,9 +202,7 @@ impl Shared {
                             Ok(super::line_spill::Added::New) => *bytes += len,
                             Ok(super::line_spill::Added::Seen) => {}
                             Ok(super::line_spill::Added::Collision) => {
-                                if collision.is_none() {
-                                    collision = Some(line);
-                                }
+                                collisions.add_collision(line);
                             }
                             Err(e) => {
                                 io = Some(e.to_string());
@@ -201,9 +213,7 @@ impl Shared {
                 }
             }
         }
-        if let Some(line) = collision {
-            self.refuse(ExportError::Collision { line });
-        }
+        self.fault(collisions);
         if let Some(e) = io {
             self.refuse(ExportError::Io(e));
         }
@@ -239,24 +249,52 @@ pub(crate) struct ExportPRun {
     pub(crate) spill_chunks: usize,
 }
 
-/// One completion: its line under its own graph's names.
+/// One completion: its line under its own graph's names, or its faults, as the
+/// sequential `--stream` export finds them: with the payload check; on a failure, the payload
+/// faults and the line encoded unchecked, every value of it. A line that encodes unchecked is
+/// kept (its payload fault is reported, the line still meets the others).
 fn line_of_graph(
     g: &ExecutionGraph,
     s: &CompactSummary,
     names: &[String],
+    visible: &[String],
     roles: &[String],
-) -> Result<String, ExportError> {
+    faults: &mut FaultSet,
+) -> Option<String> {
     let mut threads = ThreadNames::new();
     record_thread_names(g, &mut threads);
-    line_of(&s.sig, &s.ord, names, &|v| {
+    let checked = line_of_keyed(&s.sig, &s.ord, names, &|v| {
         encode_declared(v, &threads, Some((g, roles)))
-    }).map_err(|e| match e {
-        ExportError::Thread { type_name, reason } => ExportError::Thread {
-            type_name,
-            reason: reason.replace("thread of the run", "thread of this graph"),
-        },
-        other => other,
-    })
+    });
+    if let Ok(line) = checked {
+        return Some(line);
+    }
+    if let Some((k, e)) = payload_fault(&s.sig, g, visible, roles) {
+        faults.add(FaultKind::Payload, k, e);
+    }
+    let (r, touched) = reads_thread_name(|| {
+        line_of_keyed(&s.sig, &s.ord, names, &|v| encode_generic(v, &threads))
+    });
+    match r {
+        Ok(line) => Some(line),
+        Err(f) => {
+            let (k, e) = *f;
+            let e = match e {
+                ExportError::Thread { type_name, reason } => ExportError::Thread {
+                    type_name,
+                    reason: reason.replace("thread of the run", "thread of this graph"),
+                },
+                other => other,
+            };
+            let kind = if touched {
+                FaultKind::NamedEncoding
+            } else {
+                FaultKind::Encoding
+            };
+            faults.add(kind, k, e);
+            None
+        }
+    }
 }
 
 /// The header, then the lines in the order given, each dropped as it is
@@ -375,6 +413,7 @@ where
         }),
         acc: Mutex::new(Acc::default()),
         first: Mutex::new(None),
+        faults: Mutex::new(FaultSet::default()),
         cancel: Arc::clone(&cancel),
         #[cfg(test)]
         completions: std::sync::atomic::AtomicUsize::new(0),
@@ -424,13 +463,24 @@ where
                     shared.refuse(e);
                     return SinkVerdict::Stop;
                 }
+                // B9: as the sequential export counts them (`assert_threads`), before the line:
+                // a completion whose line has a fault still counts its failed assertions, which
+                // decide `SpecErrors` before any fault is reported.
+                let (other, in_main) = super::interchange::assert_threads(g);
+                WORKER.with(|w| {
+                    let mut w = w.borrow_mut();
+                    let w = w.as_mut().expect("conformance: export-p's worker is set");
+                    w.acc.assertions += usize::from(other && !in_main);
+                    w.acc.main_asserts += usize::from(in_main);
+                });
                 let s = CompactSummary::at_completion(g, &visible, "specification");
-                let line = match line_of_graph(g, &s, &names, &roles) {
-                    Ok(line) => line,
-                    Err(e) => {
-                        shared.refuse(e);
-                        return SinkVerdict::Stop;
-                    }
+                let mut found = FaultSet::default();
+                let line = line_of_graph(g, &s, &names, &visible, &roles, &mut found);
+                shared.fault(found);
+                // A line with a fault is not written; the run goes on, as the
+                // sequential export's does.
+                let Some(line) = line else {
+                    return SinkVerdict::Continue;
                 };
                 WORKER.with(|w| {
                     let mut w = w.borrow_mut();
@@ -447,12 +497,13 @@ where
                             }
                         }
                     }
+                    if let Some(line) = collision.take() {
+                        let mut f = FaultSet::default();
+                        f.add_collision(line);
+                        shared.fault(f);
+                    }
                     w.acc.summarise += t.elapsed();
                     w.acc.graphs += 1;
-                    // B9: as the sequential export counts them (`assert_threads`).
-                    let (other, in_main) = super::interchange::assert_threads(g);
-                    w.acc.assertions += usize::from(other && !in_main);
-                    w.acc.main_asserts += usize::from(in_main);
                     if blocked {
                         w.acc.blocked += 1;
                     } else {
@@ -462,10 +513,6 @@ where
                     super::graph_audit::record(&audit, g, &visible);
                     let (v, b, m, p) = counts;
                     w.acc.shape.add_summary_counts(v, b, m, p);
-                    if let Some(line) = collision {
-                        shared.refuse(ExportError::Collision { line });
-                        return SinkVerdict::Stop;
-                    }
                     if w.lines.len() >= flush_entries {
                         w.acc.max_worker_lines = w.acc.max_worker_lines.max(w.lines.len());
                         shared.flush(std::mem::take(&mut w.lines));
@@ -556,6 +603,17 @@ where
     }
     if shared.cancel.is_cancelled() {
         return Err(ExportError::NotExhausted("cancelled".to_string()));
+    }
+    // The run's least fault by the sequential export's precedence for the mode, after
+    // the run's own refusals, as the sequential export reports them.
+    let faults = std::mem::take(
+        &mut *shared
+            .faults
+            .lock()
+            .expect("conformance: export-p's faults"),
+    );
+    if let Some(e) = faults.resolve(stream) {
+        return Err(e);
     }
     let merged = match merged {
         Merged::Map(m) => m,

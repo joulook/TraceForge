@@ -1009,44 +1009,81 @@ fn pe5_model() {
     assert!(!p.exists(), "conformance: PE: no file");
 }
 
-/// The cancel curtails the run: executions, by a counter, far below the control's.
+/// `runs(fault, name)`: executions (by a counter) and the outcome of the gated program whose
+/// execution with first client 2 (past the warmup) has `fault`, or none for the control.
+fn pe5_runs(d: &Path, fault: Option<fn()>, name: &str) -> (usize, Result<(), String>) {
+    let n = Arc::new(AtomicUsize::new(0));
+    let m = Arc::clone(&n);
+    let r = par(
+        &["v"],
+        DEFAULT_FLUSH,
+        0,
+        ExportPSeams::default(),
+        &d.join(name),
+        move || {
+            m.fetch_add(1, Ordering::SeqCst);
+            gated(3, 4, move |first, _| match fault {
+                Some(f) if first == 2 => f(),
+                _ => send_one(W(false)),
+            });
+        },
+    );
+    (
+        n.load(Ordering::SeqCst),
+        r.map(|_| ()).map_err(|e| e.to_string()),
+    )
+}
+
+fn pe5_say(what: &str, n: usize, control: usize) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "PE: {what}: {n} executions against the control's {control}"
+    );
+}
+
+/// An encoding fault does not cancel the run (a later execution may hold a smaller
+/// key): the run explores every execution, as the control does, and the fault is still the
+/// refusal. (The fault once curtailed the run; `pe5_a_role_refusal_still_cancels`
+/// keeps that for a refusal that still stops the run.)
 #[test]
-fn pe5_cancel_is_effective() {
+fn pe5_a_fault_no_longer_curtails_the_run() {
     let d = dir("pe5e");
-    let runs = |bad: bool, name: &str| {
-        let n = Arc::new(AtomicUsize::new(0));
-        let m = Arc::clone(&n);
-        let r = par(
-            &["v"],
-            DEFAULT_FLUSH,
-            0,
-            ExportPSeams::default(),
-            &d.join(name),
-            move || {
-                m.fetch_add(1, Ordering::SeqCst);
-                gated(3, 4, move |first, _| send_one(W(bad && first == 2)));
-            },
-        );
-        (
-            n.load(Ordering::SeqCst),
-            r.map(|_| ()).map_err(|e| e.to_string()),
-        )
-    };
-    let (control, ok) = runs(false, "c");
+    let (control, ok) = pe5_runs(&d, None, "c");
     assert!(ok.is_ok(), "conformance: PE: the control: {ok:?}");
     assert_eq!(control, 34650, "conformance: PE: the control's endings");
-    let (curtailed, refused) = runs(true, "e");
+    let (n, refused) = pe5_runs(&d, Some(|| send_one(W(true))), "e");
     assert!(
         refused.as_ref().is_err_and(|e| e.contains("@@")),
         "conformance: PE: the refusal: {refused:?}"
     );
-    {
-        use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr(),
-            "PE: {curtailed} executions against the control's {control}"
-        );
-    }
+    pe5_say("a fault", n, control);
+    assert_eq!(n, control, "conformance: PE: a fault curtailed the run");
+}
+
+/// A role-check refusal (a declared payload-nameable name on a daemon) still cancels the run:
+/// executions, by a counter, far below the control's.
+#[test]
+fn pe5_a_role_refusal_still_cancels() {
+    let d = dir("pe5r");
+    let (control, ok) = pe5_runs(&d, None, "c");
+    assert!(ok.is_ok(), "conformance: PE: the control: {ok:?}");
+    assert_eq!(control, 34650, "conformance: PE: the control's endings");
+    let daemon = || {
+        let _ = crate::thread::Builder::new()
+            .name("p".to_owned())
+            .spawn_daemon(|| {})
+            .unwrap();
+        send_one(W(false));
+    };
+    let (curtailed, refused) = pe5_runs(&d, Some(daemon), "r");
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("declared payload-nameable name is a daemon")),
+        "conformance: PE: the refusal: {refused:?}"
+    );
+    pe5_say("a role refusal", curtailed, control);
     assert!(
         curtailed * 2 < control,
         "conformance: PE: {curtailed} executions against the control's {control}"
@@ -1078,4 +1115,209 @@ fn pe5_seam() {
         "conformance: PE: the error first"
     );
     assert!(!q.exists(), "conformance: PE: no file");
+}
+
+// =========================================================================
+// `FaultSet` (the least fault per kind, the mode's precedence)
+// =========================================================================
+
+mod fault_set {
+    use crate::conformance::interchange::{ExportError, FaultKey, FaultKind, FaultSet};
+
+    /// An `Unparsed` error whose key is (`line`, `column`, `thread`); `ty` varies its text only.
+    fn fault(ty: &str, line: &str, column: usize, thread: &str) -> (FaultKey, ExportError) {
+        let e = ExportError::Unparsed {
+            type_name: ty.into(),
+            rendering: line.into(),
+            at: column,
+        };
+        (FaultKey::of_value(&crate::Val::new(0u32), &e, thread), e)
+    }
+
+    fn set(entries: &[(FaultKind, (FaultKey, ExportError))]) -> FaultSet {
+        let mut s = FaultSet::default();
+        for (kind, (k, e)) in entries.iter().cloned() {
+            s.add(kind, k, e);
+        }
+        s
+    }
+
+    /// The rendering of the reported fault ("" for none).
+    fn reported(s: FaultSet, stream: bool) -> String {
+        match s.resolve(stream) {
+            None => String::new(),
+            Some(ExportError::Unparsed { rendering, .. }) => rendering,
+            Some(ExportError::Collision { line }) => line,
+            Some(other) => panic!("conformance: fault choice: {other}"),
+        }
+    }
+
+    use FaultKind::{Collision as C, Encoding as E, NamedEncoding as N, Payload as P};
+
+    fn one_of_each() -> Vec<(FaultKind, (FaultKey, ExportError))> {
+        vec![
+            (E, fault("T", "e", 0, "v")),
+            (C, fault("T", "c", 0, "v")),
+            (N, fault("T", "n", 0, "v")),
+            (P, fault("T", "p", 0, "v")),
+        ]
+    }
+
+    #[test]
+    fn fault_set_stream_precedence_encoding_collision_named_payload() {
+        let all = one_of_each();
+        assert_eq!(reported(set(&all), true), "e");
+        assert_eq!(reported(set(&all[1..]), true), "c");
+        assert_eq!(reported(set(&all[2..]), true), "n");
+        assert_eq!(reported(set(&all[3..]), true), "p");
+        // whatever the order of the adds
+        let mut rev = all.clone();
+        rev.reverse();
+        assert_eq!(reported(set(&rev), true), "e");
+    }
+
+    #[test]
+    fn fault_set_in_memory_precedence_encoding_payload_collision() {
+        let all = one_of_each();
+        assert_eq!(reported(set(&all), false), "e");
+        // without E: N is an encoding fault in memory, before payload and collision
+        assert_eq!(reported(set(&all[1..]), false), "n");
+        let c_p = [all[1].clone(), all[3].clone()];
+        assert_eq!(reported(set(&c_p), false), "p");
+        assert_eq!(reported(set(&all[1..2]), false), "c");
+        // the two encoding kinds pooled: the least key, whichever kind holds it
+        let pooled = [(E, fault("T", "z", 0, "v")), (N, fault("T", "a", 0, "v"))];
+        assert_eq!(reported(set(&pooled), false), "a");
+        // the stream keeps them apart: Encoding first, whatever the keys
+        assert_eq!(reported(set(&pooled), true), "z");
+    }
+
+    #[test]
+    fn fault_set_least_key_line_then_column_then_thread() {
+        for (a, b, want) in [
+            // the line first, whatever the column and thread
+            (fault("T", "b", 0, "a"), fault("T", "a", 9, "z"), "a"),
+            // equal lines: the column
+            (fault("T", "x", 2, "a"), fault("T", "x", 1, "z"), "x@1"),
+            // equal line and column: the thread name
+            (fault("T", "x", 1, "w"), fault("T", "x", 1, "v"), "x@1:v"),
+        ] {
+            for order in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                let mut s = FaultSet::default();
+                for (k, e) in order {
+                    s.add(E, k, e);
+                }
+                let got = match s.resolve(true) {
+                    Some(ExportError::Unparsed { rendering, at, .. }) => (rendering, at),
+                    other => panic!("conformance: fault choice: {other:?}"),
+                };
+                match want {
+                    "a" => assert_eq!(got.0, "a"),
+                    "x@1" => assert_eq!(got, ("x".to_owned(), 1)),
+                    // the thread is not in the error: the key that won is the one with `v`
+                    "x@1:v" => {
+                        assert_eq!(got, ("x".to_owned(), 1));
+                        let v = fault("T", "x", 1, "v").0;
+                        let w = fault("T", "x", 1, "w").0;
+                        assert!(
+                            v < w,
+                            "conformance: fault choice: the thread orders the keys"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    // The thread decides before the text. Same line and column, threads
+    // `v` < `w`, texts in the opposite order (`v`'s `Z` > `w`'s `A`): `v`'s is kept, whatever
+    // the order of the adds.
+    #[test]
+    fn fault_set_the_thread_orders_before_the_text() {
+        let v = fault("Z", "x", 1, "v");
+        let w = fault("A", "x", 1, "w");
+        assert!(
+            v.0 < w.0,
+            "conformance: fault choice: the keys differ by the thread only"
+        );
+        assert!(
+            v.1.to_string() > w.1.to_string(),
+            "conformance: fault choice: the texts in the opposite order"
+        );
+        for order in [[v.clone(), w.clone()], [w.clone(), v.clone()]] {
+            for (kind, stream) in [(E, true), (N, false), (P, true), (C, false)] {
+                let mut s = FaultSet::default();
+                for (k, e) in order.clone() {
+                    s.add(kind, k, e);
+                }
+                match s.resolve(stream) {
+                    Some(ExportError::Unparsed { type_name, .. }) => assert_eq!(type_name, "Z"),
+                    other => panic!("conformance: fault choice: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fault_set_equal_keys_keep_the_smaller_text() {
+        let a = fault("A", "x", 0, "v");
+        let b = fault("B", "x", 0, "v");
+        assert_eq!(a.0, b.0, "conformance: fault choice: one key");
+        for order in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            let mut s = FaultSet::default();
+            for (k, e) in order {
+                s.add(P, k, e);
+            }
+            match s.resolve(false) {
+                Some(ExportError::Unparsed { type_name, .. }) => assert_eq!(type_name, "A"),
+                other => panic!("conformance: fault choice: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fault_set_collisions_keep_the_least_line() {
+        for lines in [["y", "x"], ["x", "y"]] {
+            let mut s = FaultSet::default();
+            for l in lines {
+                s.add_collision(l.to_owned());
+            }
+            assert_eq!(reported(s, true), "x");
+        }
+    }
+
+    #[test]
+    fn fault_set_merge_is_the_union() {
+        let all = one_of_each();
+        let extra = [
+            (E, fault("T", "d", 0, "v")),
+            (P, fault("T", "o", 0, "v")),
+            (C, fault("T", "b", 0, "v")),
+        ];
+        for stream in [true, false] {
+            let mut whole: Vec<_> = all.clone();
+            whole.extend(extra.iter().cloned());
+            let want = reported(set(&whole), stream);
+            let mut x = set(&all);
+            x.merge(set(&extra));
+            let mut y = set(&extra);
+            y.merge(set(&all));
+            assert_eq!(reported(x, stream), want);
+            assert_eq!(reported(y, stream), want);
+        }
+        // the least of each kind survives the merge: without E, collision "b" beats "c" (stream)
+        let mut x = set(&all[1..]);
+        x.merge(set(&extra[2..]));
+        assert_eq!(reported(x, true), "b");
+    }
+
+    #[test]
+    fn fault_set_an_empty_set_reports_nothing() {
+        let s = FaultSet::default();
+        assert!(s.is_empty());
+        assert!(s.resolve(true).is_none());
+        assert!(FaultSet::default().resolve(false).is_none());
+        assert!(!set(&one_of_each()[..1]).is_empty());
+    }
 }
