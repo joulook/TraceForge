@@ -480,8 +480,9 @@ fn predetermined_named_choices_match_sequential_at_every_pool_size() {
 
 // Pool sizes 1, 2, 4, 8 and several chunk sizes on programs with forward revisits only,
 // backward revisits, pruned and blocked executions: records and (execs, block) equal the
-// sequential run. Fails on 1fe60fc for `pruned`/`mixed` at interval 1 (6742965's defect, see
-// chunk tests below) and is the regression net for the hand-out (order only, same set).
+// sequential run. Equivalence coverage: it passes before 15acf59 and before 6742965 too (a
+// plain `assume` does not set the stop flag; the conformance-prune tests below pin 6742965).
+// It is the regression net for the hand-out, which changes the order only, not the set.
 #[test]
 fn pool_sizes_and_chunks_equal_sequential() {
     let programs: [(&str, Prog); 5] = [

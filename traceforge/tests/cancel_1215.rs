@@ -326,10 +326,10 @@ fn scenario_user_catch_unwind_then_return_does_not_hang_or_corrupt() {
     assert_eq!((after.execs, after.block), (0, 4));
 }
 
-// The user catches the cancel and blocks again (a second receive yields): `cancel` gives up
-// after its bounded resumes and falls back to generator's cancel. No hang; the counts stay
-// hand-derived and later executions are unaffected (the in-run live-guard check).
-// Fails on a `cancel` without a resume bound (would loop forever: caught by the deadline).
+// The user catches the cancel and blocks again (a second receive). Expected if supported: no
+// hang, hand-derived counts, later executions unaffected (the in-run live-guard check).
+// Observed (1fe60fc and the head): the second receive panics inside the callback, before any
+// yield (`recv_msg_block` -> `self_loc_comm` -> `execution.rs:366`, no current task).
 fn scenario_user_catch_unwind_then_yield_again_does_not_hang_or_corrupt() {
     let c = Counts::default();
     let caught = Arc::new(AtomicUsize::new(0));
@@ -407,18 +407,52 @@ fn scenario_destructor_reading_thread_id_during_unwind() {
     assert_eq!(c.live(), 0);
 }
 
+/// Sends `5u32` to `to` when dropped during an unwind. The destination is captured before
+/// the cancel, so the destructor makes no lookup of the current thread before sending.
+struct SendOnUnwind {
+    to: thread::ThreadId,
+    sent: Arc<AtomicUsize>,
+}
+
+impl Drop for SendOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            traceforge::send_msg(self.to, 5u32);
+        }
+    }
+}
+
+// A parked receiver holds a guard that sends to main (id captured by main before spawning)
+// during the cancel's unwind. Expected if supported: as `api_in_destructor`, 8 blocked
+// executions, records 0..8 once each, and the send attempted in each (`sent == 8`).
 fn scenario_destructor_sending_during_unwind() {
-    let c = Counts::default();
-    let c2 = c.clone();
-    let (s, r) = within(120, move || {
-        api_in_destructor(&c2, || {
-            let me = thread::current().id();
-            traceforge::send_msg(me, 5u32);
+    let sent = Arc::new(AtomicUsize::new(0));
+    let rec: Arc<Mutex<Vec<u32>>> = Default::default();
+    let (sent2, rec2) = (sent.clone(), rec.clone());
+    let s = within(120, move || {
+        traceforge::verify(config(), move || {
+            let main = thread::current().id();
+            let sent3 = sent2.clone();
+            thread::spawn(move || {
+                let _g = SendOnUnwind {
+                    to: main,
+                    sent: sent3,
+                };
+                let _: u32 = traceforge::recv_msg_block();
+            });
+            let mut v = 0;
+            for i in 0..3 {
+                v |= (traceforge::nondet() as u32) << i;
+            }
+            rec2.lock().unwrap().push(v);
         })
     });
+    let mut r = rec.lock().unwrap().clone();
+    r.sort();
     assert_eq!((s.execs, s.block), (0, 8));
     assert_eq!(r, (0..8).collect::<Vec<u32>>());
-    assert_eq!(c.live(), 0);
+    assert_eq!(sent.load(Ordering::SeqCst), 8);
 }
 
 fn scenario_destructor_tossing_during_unwind() {
@@ -462,7 +496,7 @@ fn parallel_workers_cancel_parked_tasks() {
             for i in 0..7 {
                 v |= (traceforge::nondet() as u32) << i;
             }
-            traceforge::assume!(v % 3 != 0);
+            traceforge::assume!(!v.is_multiple_of(3));
             rec2.lock().unwrap().push(v);
         })
     });
@@ -471,7 +505,12 @@ fn parallel_workers_cancel_parked_tasks() {
     assert_eq!((s.execs, s.block), (0, 128));
     let mut r = rec.lock().unwrap().clone();
     r.sort();
-    assert_eq!(r, (0..128).filter(|v| v % 3 != 0).collect::<Vec<u32>>());
+    assert_eq!(
+        r,
+        (0..128u32)
+            .filter(|v| !v.is_multiple_of(3))
+            .collect::<Vec<u32>>()
+    );
     assert_eq!(c.made.load(Ordering::SeqCst), 128);
     assert_eq!(c.live(), 0);
 }
@@ -530,8 +569,7 @@ fn child_entry() {
     println!("CHILD-RAN");
 }
 
-// 12d29ed's message: "a function that catches the unwind and runs on, still goes through
-// generator's cancel and reinitialisation". Fails on 15acf59 AND on 1fe60fc: after the user
+// Catch-and-continue is unsupported (3ebc746's doc). Fails on the head AND on 1fe60fc: after the user
 // returns from its `catch_unwind`, the task's own end (TraceForge code in the continuation
 // body) runs in the stopped execution and panics (`execution.rs:366` `current()` on
 // `Stopped`, via `next_pos`); `verify` panics instead of returning.
@@ -541,18 +579,18 @@ fn user_catch_unwind_then_return() {
     in_child("return");
 }
 
-// As above, then the user blocks again (a second receive). Same failure on both commits:
-// the receive's position lookup panics before any yield, so `cancel`'s bounded resume loop
-// and its fallback are never reached.
+// As above, then the user blocks again (a second receive): the receive panics inside the
+// callback, before any yield (no current task in the stopped execution).
 #[test]
-#[ignore = "pre-existing on 1fe60fc: after the user catches the cancel, the task end panics at execution.rs:366 (no current task)"]
+#[ignore = "pre-existing on 1fe60fc: after the user catches the cancel, the second receive panics inside the callback at execution.rs:366 (no current task)"]
 fn user_catch_unwind_then_yield_again() {
     in_child("yield");
 }
 
-// As above, then a non-yielding TraceForge call (the current thread). Same failure.
+// As above, then a non-yielding TraceForge call: `thread::current()` panics inside the
+// callback (no current task in the stopped execution).
 #[test]
-#[ignore = "pre-existing on 1fe60fc: after the user catches the cancel, the task end panics at execution.rs:366 (no current task)"]
+#[ignore = "pre-existing on 1fe60fc: after the user catches the cancel, thread::current() panics inside the callback at execution.rs:366 (no current task)"]
 fn user_catch_unwind_then_api_call() {
     in_child("api");
 }
@@ -566,8 +604,10 @@ fn destructor_reading_thread_id_during_unwind() {
     in_child("d-id");
 }
 
+// The destination is captured before the cancel; `send_msg` itself then panics in
+// `thread_loc_comm` (`execution.rs:366`, no current task) inside the destructor: abort.
 #[test]
-#[ignore = "pre-existing on 1fe60fc: a TraceForge call in a destructor during the cancel unwind panics and aborts the process"]
+#[ignore = "pre-existing on 1fe60fc: send_msg (destination captured before the cancel) panics in thread_loc_comm at execution.rs:366 (no current task) inside a destructor during the cancel unwind; the process aborts"]
 fn destructor_sending_during_unwind() {
     in_child("d-send");
 }
