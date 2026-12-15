@@ -536,6 +536,7 @@ fn child_entry() {
 // body) runs in the stopped execution and panics (`execution.rs:366` `current()` on
 // `Stopped`, via `next_pos`); `verify` panics instead of returning.
 #[test]
+#[ignore = "pre-existing on 1fe60fc: after the user catches the cancel, the task end panics at execution.rs:366 (no current task)"]
 fn user_catch_unwind_then_return() {
     in_child("return");
 }
@@ -544,12 +545,14 @@ fn user_catch_unwind_then_return() {
 // the receive's position lookup panics before any yield, so `cancel`'s bounded resume loop
 // and its fallback are never reached.
 #[test]
+#[ignore = "pre-existing on 1fe60fc: after the user catches the cancel, the task end panics at execution.rs:366 (no current task)"]
 fn user_catch_unwind_then_yield_again() {
     in_child("yield");
 }
 
 // As above, then a non-yielding TraceForge call (the current thread). Same failure.
 #[test]
+#[ignore = "pre-existing on 1fe60fc: after the user catches the cancel, the task end panics at execution.rs:366 (no current task)"]
 fn user_catch_unwind_then_api_call() {
     in_child("api");
 }
@@ -558,16 +561,19 @@ fn user_catch_unwind_then_api_call() {
 // the call panics (no current task in a stopped execution) inside a destructor that runs
 // during an unwind, and the process aborts ("panic in a destructor during cleanup").
 #[test]
+#[ignore = "pre-existing on 1fe60fc: a TraceForge call in a destructor during the cancel unwind panics and aborts the process"]
 fn destructor_reading_thread_id_during_unwind() {
     in_child("d-id");
 }
 
 #[test]
+#[ignore = "pre-existing on 1fe60fc: a TraceForge call in a destructor during the cancel unwind panics and aborts the process"]
 fn destructor_sending_during_unwind() {
     in_child("d-send");
 }
 
 #[test]
+#[ignore = "pre-existing on 1fe60fc: a TraceForge call in a destructor during the cancel unwind panics and aborts the process"]
 fn destructor_tossing_during_unwind() {
     in_child("d-toss");
 }

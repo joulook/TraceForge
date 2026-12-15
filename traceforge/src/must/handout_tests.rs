@@ -283,6 +283,44 @@ fn split_at_every_prefix_explores_each_graph_once() {
     }
 }
 
+// Which half leaves, by its effect: the taker gets the lower-stamp revisits, whose subtrees
+// are the large ones (the reason for the hand-out). The explored set is the same whichever half
+// leaves (each side gets a copy of the graph, and a revisit reads only events up to its stamp),
+// so this checks how the executions split between the two sides, not the union of results.
+// Six tosses, split after the first execution: the revisit at toss i flips it and explores the
+// 2^(5 - i) completions of the later tosses. Hand-derived: the low half (tosses 0, 1, 2) is
+// 32 + 16 + 8 = 56 executions for the taker; the splitter keeps its first execution plus the
+// high half, 1 + 4 + 2 + 1 = 8. Total 64.
+// Fails when the high half is handed out (mutant M2: taker 7, splitter 57).
+#[test]
+fn split_hands_the_large_low_stamp_subtrees_to_the_taker() {
+    let r: Records = Default::default();
+    let must = prefix(tosses6, &r, 1);
+    let item = must
+        .borrow_mut()
+        .split_current_rqueue()
+        .expect("six keys split");
+    finish(&must, tosses6, &r);
+    let splitter = must.borrow().stats();
+    Must::set_current(None);
+    let taker = Rc::new(RefCell::new(Must::new(config(), false)));
+    taker.borrow_mut().load_state_stack(vec![item]);
+    finish(&taker, tosses6, &r);
+    let t = taker.borrow().stats();
+    Must::set_current(None);
+    assert_eq!((t.execs, t.block), (56, 0), "the taker's executions");
+    assert_eq!(
+        (splitter.execs, splitter.block),
+        (8, 0),
+        "the splitter's executions"
+    );
+    let mut want: Vec<Vec<u32>> = (0..64u32)
+        .map(|v| (0..6).map(|i| (v >> (5 - i)) & 1).collect())
+        .collect();
+    want.sort();
+    assert_eq!(sorted(&r), want, "each of the 64 executions once");
+}
+
 // --- the hand-out policy (parallel_verify::hand_out_current) -------------------------------
 
 fn partitioned(
