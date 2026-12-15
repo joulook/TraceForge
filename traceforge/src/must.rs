@@ -2283,6 +2283,13 @@ impl Must {
                 crate::conformance::report::SearchEnd::StateSpaceExhausted
             };
             must.borrow_mut().conf_record_end(end);
+            // The execution is over here too. A chunked caller (the parallel driver) resumes with `try_revisit`
+            // and `begin_execution`, neither of which clears the stop flag, so close the execution as the path
+            // below does: a stop set by this execution (a prune) must not end the next one before its first step.
+            if let Some(conf) = must.borrow_mut().conf.as_mut() {
+                conf.end_execution();
+            }
+            must.borrow_mut().unstop();
             return true; // no more executions.
         }
 
