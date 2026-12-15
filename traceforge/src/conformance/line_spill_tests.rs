@@ -356,8 +356,37 @@ fn open_under(dir: &Path, tmp: &Path) -> usize {
 /// A sampler thread watches `/proc/self/fd` while a large merge runs: never more than fan_in
 /// chunk files plus one output (an intermediate chunk or `<out>.tmp`) open at once. Sampling
 /// can miss a peak, so this can only catch a violation; the peak seen is printed.
+///
+/// The check runs in a child process that runs this test alone. A sample lists the
+/// descriptors, then reads each link; in the full suite another test can close a listed
+/// descriptor in between and the merge reuse its number, so one sample counted more files
+/// than were open at once (`fan_in 2: 4 files open at once` under load). Alone, the other
+/// descriptors stay put and a sample counts at most the files open when it listed them.
 #[test]
 fn fan_in_bounds_the_open_files() {
+    const CHILD: &str = "TRACEFORGE_FAN_IN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("{module}::fan_in_bounds_the_open_files"),
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        print!("{stdout}");
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child: {}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     if !Path::new("/proc/self/fd").is_dir() {
         println!("no /proc/self/fd: skipped");
         return;
