@@ -91,22 +91,20 @@ fn new_lock(init: bool) {
     }
 }
 
+// One CAS attempt: a failed one is assumed away, so no retry loop is needed.
 fn lock(v: &ThreadId) {
-    loop {
-        send_msg(*v, ShVarMsg::CAS::<bool>(current().id(), false, true));
-        let e = if let ShVarMsg::CASResponse(i) = traceforge::recv_msg_block::<ShVarMsg<bool>>() {
-            i
-        } else {
-            traceforge::assume!(false);
-            panic!();
-        };
-        if e {
-            break; // lock acquired
-        } else {
-            traceforge::assume!(false);
-            panic!();
-        }
+    send_msg(*v, ShVarMsg::CAS::<bool>(current().id(), false, true));
+    let e = if let ShVarMsg::CASResponse(i) = traceforge::recv_msg_block::<ShVarMsg<bool>>() {
+        i
+    } else {
+        traceforge::assume!(false);
+        panic!();
+    };
+    if !e {
+        traceforge::assume!(false);
+        panic!();
     }
+    // lock acquired
 }
 
 fn unlock(v: &ThreadId) {
