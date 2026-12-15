@@ -45,6 +45,41 @@ unsafe impl Send for ContinuationFunction {}
 enum ContinuationInput {
     Resume,
     Exit,
+    /// Stop the running function: [`switch`] unwinds it with [`CancelUnwind`] (see [`Continuation::cancel`]).
+    Cancel,
+}
+
+/// The payload of a cooperative cancel. It is raised with `std::panic::resume_unwind`, which neither calls the panic
+/// hook nor takes the process-wide hook lock; `generator`'s own cancel takes that lock twice per cancel
+/// (`take_hook`, `set_hook`) and once more for the hook call, which serialised the parallel driver's workers.
+struct CancelUnwind;
+
+/// The body every continuation runs: wait for a function, run it, report it finished. A [`CancelUnwind`] out of the
+/// function ends it like a return; a `Cancel` while waiting drops a function that never started.
+fn continuation_body(function: ContinuationFunction) -> ContinuationOutput {
+    loop {
+        // Tell the caller we've finished the previous user function (or if this is our
+        // first time around the loop, the caller below expects us to pretend we've
+        // finished the previous function).
+        match generator::yield_(ContinuationOutput::Finished) {
+            None | Some(ContinuationInput::Exit) => break,
+            Some(ContinuationInput::Cancel) => {
+                function.0.take();
+                continue;
+            }
+            Some(ContinuationInput::Resume) => (),
+        }
+
+        let f = function.0.take().expect("must have a function to run");
+
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            if !payload.is::<CancelUnwind>() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    ContinuationOutput::Exited
 }
 
 /// Outputs that a continuation can pass back to us
@@ -70,26 +105,7 @@ impl Continuation {
         let mut gen = {
             let function = function.clone();
 
-            Gn::new_opt(stack_size, move || {
-                // Move the whole `ContinuationFunction`, not just its field (Rust 2021 thing)
-                let _ = &function;
-
-                loop {
-                    // Tell the caller we've finished the previous user function (or if this is our
-                    // first time around the loop, the caller below expects us to pretend we've
-                    // finished the previous function).
-                    match generator::yield_(ContinuationOutput::Finished) {
-                        None | Some(ContinuationInput::Exit) => break,
-                        _ => (),
-                    }
-
-                    let f = function.0.take().expect("must have a function to run");
-
-                    f();
-                }
-
-                ContinuationOutput::Exited
-            })
+            Gn::new_opt(stack_size, move || continuation_body(function))
         };
 
         // Resume the generator once to get it into the loop
@@ -110,18 +126,8 @@ impl Continuation {
         self.function.0.take();
 
         let function = self.function.clone();
-        self.generator.init_code(move || {
-            let _ = &function;
-            loop {
-                match generator::yield_(ContinuationOutput::Finished) {
-                    None | Some(ContinuationInput::Exit) => break,
-                    _ => (),
-                }
-                let f = function.0.take().expect("must have a function to run");
-                f();
-            }
-            ContinuationOutput::Exited
-        });
+        self.generator
+            .init_code(move || continuation_body(function));
         let ret = self.generator.resume().unwrap();
         debug_assert_eq!(ret, ContinuationOutput::Finished);
         self.state = ContinuationState::NotReady;
@@ -129,6 +135,24 @@ impl Continuation {
 
     pub fn cancel_gen(&mut self) {
         self.generator.cancel();
+    }
+
+    /// Stops the function this continuation runs, without `generator`'s cancel: resumes it with `Cancel`, so the
+    /// pending [`switch`] unwinds the function's stack with [`CancelUnwind`] and the body waits for the next function.
+    /// Returns false, leaving the caller to `cancel_gen` and `reinitialize_generator`, if the generator is already
+    /// done (a panic ended it). User code that catches the unwind and runs on is not supported, as it was not under
+    /// `generator`'s cancel: it runs on in a stopped execution and panics there. The bound on resumes only keeps
+    /// such code from being resumed forever.
+    pub fn cancel(&mut self) -> bool {
+        for _ in 0..4 {
+            if self.generator.is_done() {
+                return false;
+            }
+            if self.resume_with_input(ContinuationInput::Cancel) == ContinuationOutput::Finished {
+                return true;
+            }
+        }
+        false
     }
 	 
 
@@ -327,8 +351,11 @@ pub(crate) fn switch() {
         return;
     }
     if ExecutionState::maybe_yield() {
-        let r = generator::yield_(ContinuationOutput::Yielded).unwrap();
-        assert!(matches!(r, ContinuationInput::Resume));
+        match generator::yield_(ContinuationOutput::Yielded).unwrap() {
+            ContinuationInput::Resume => {}
+            ContinuationInput::Cancel => std::panic::resume_unwind(Box::new(CancelUnwind)),
+            ContinuationInput::Exit => panic!("a running continuation was told to exit"),
+        }
     }
 }
 

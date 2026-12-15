@@ -299,8 +299,10 @@ impl ExecutionState {
                 Ok(refcell) => {
                     if !finished {
                         let mut pc = refcell.borrow_mut();
-                        pc.cancel_gen();
-                        pc.reinitialize_generator();
+                        if !pc.cancel() {
+                            pc.cancel_gen();
+                            pc.reinitialize_generator();
+                        }
                         drop(pc);
                     }
                     drop(refcell);

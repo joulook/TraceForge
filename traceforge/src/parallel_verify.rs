@@ -315,6 +315,10 @@ where
 struct RayonQueueMetrics {
     /// Monotonic counter for assigning unique task IDs (for logging).
     total_spawned: AtomicUsize,
+    /// Tasks spawned and not finished (queued or running), the root excluded.
+    open: AtomicUsize,
+    /// The pool size.
+    workers: usize,
     /// Frozen thread index mapping computed by the root worker during its
     /// first exploration. Cloned into each rayon task so that `named_nondet`
     /// produces consistent thread indices across all workers.
@@ -346,6 +350,8 @@ where
     let conf = Arc::new(conf);
     let metrics = Arc::new(RayonQueueMetrics {
         total_spawned: AtomicUsize::new(0),
+        open: AtomicUsize::new(0),
+        workers: num_workers,
         frozen_map: Mutex::new(None),
     });
 
@@ -445,7 +451,8 @@ where
 
         // After each interval, drain saved states and distribute as new tasks
         let saved = must.borrow_mut().drain_saved_states();
-        let surplus = filter_nonempty_work_items(saved);
+        let mut surplus = filter_nonempty_work_items(saved);
+        hand_out_current(&must, &metrics, &mut surplus);
         spawn_batched_tasks(
             scope, surplus, &conf, &f, &metrics, &results, &first_panic, interval, batch_size,
             &hooks,
@@ -523,6 +530,9 @@ fn rayon_queue_task<'scope, F>(
 ) where
     F: Fn() + Send + Sync + 'static,
 {
+    // Counted open from its spawn; closed when the task ends, by return or by unwind.
+    let _open = OpenTask(&metrics.open);
+
     // --- Setup: acquire and configure Must + ContinuationPool ---
 
     let must = RAYON_CACHED_MUST.with(|cached| {
@@ -584,7 +594,8 @@ fn rayon_queue_task<'scope, F>(
             // interval. These are new branching points to explore. Distribute
             // them as child rayon tasks for parallel exploration.
             let saved = must.borrow_mut().drain_saved_states();
-            let surplus_items = filter_nonempty_work_items(saved);
+            let mut surplus_items = filter_nonempty_work_items(saved);
+            hand_out_current(&must, metrics, &mut surplus_items);
 
             if !surplus_items.is_empty() {
                 let total_revisits: usize = surplus_items
@@ -696,6 +707,7 @@ fn spawn_batched_tasks<'scope, F>(
         else {
             return;
         };
+        metrics.open.fetch_add(1, Ordering::Relaxed);
 
         scope.spawn(move |s| {
             rayon_queue_task(
@@ -703,6 +715,39 @@ fn spawn_batched_tasks<'scope, F>(
                 child_id, &hooks,
             );
         });
+    }
+}
+
+/// Hand-out policy: when fewer tasks are open than the pool has workers, the splitting task also gives away the
+/// lower-stamp half of its current queue ([`Must::split_current_rqueue`]), besides the states its backward revisits
+/// saved. Without it a task kept every forward revisit of its current state, and on Neon 3,1,1 about 4 of 32
+/// workers had work.
+///
+/// Not with predetermined named choices: a choice's thread index is assigned when first met and kept in the
+/// task's `frozen_thread_index_map`, while a taker starts from the map frozen after the warmup, so an index
+/// assigned after the warmup could differ in the taker and pick a different predetermined value.
+fn hand_out_current(
+    must: &Rc<RefCell<Must>>,
+    metrics: &RayonQueueMetrics,
+    items: &mut Vec<QueueWorkItem>,
+) {
+    if metrics.open.load(Ordering::Relaxed) + items.len() + 1 >= metrics.workers {
+        return;
+    }
+    if !must.borrow().config.predetermined_choices.is_empty() {
+        return;
+    }
+    if let Some(item) = must.borrow_mut().split_current_rqueue() {
+        items.push(item);
+    }
+}
+
+/// Decrements [`RayonQueueMetrics::open`] when a task ends, by return or by unwind.
+struct OpenTask<'a>(&'a AtomicUsize);
+
+impl Drop for OpenTask<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
