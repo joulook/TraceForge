@@ -761,6 +761,29 @@ impl Must {
         // explicitly by the caller (frozen map) or persist across tasks.
     }
 
+    /// The parallel driver's hand-out of the current state: when its queue holds revisits at two or more stamps,
+    /// those below the median stamp leave with a copy of the current graph; the higher ones stay. A revisit keyed at
+    /// stamp k reads only events of stamp at most k (a forward revisit cuts to its event's stamp; a backward one is
+    /// keyed by its send's stamp and keeps that send's porf), and the queue is popped highest stamp first. So the
+    /// events a handed-out revisit reads are those the current state would still hold when it reached that revisit.
+    /// Each revisit is explored once, here or by the taker. The taker's state starts with a fresh `conf_carry`, as
+    /// every handed-out saved state does.
+    pub(crate) fn split_current_rqueue(&mut self) -> Option<(ExecutionGraph, RQueue)> {
+        let keys = self.current.rqueue.len();
+        if keys < 2 {
+            return None;
+        }
+        let mid = *self
+            .current
+            .rqueue
+            .keys()
+            .nth(keys / 2)
+            .expect("at least two keys");
+        let high = self.current.rqueue.split_off(&mid);
+        let low = std::mem::replace(&mut self.current.rqueue, high);
+        Some((self.current.graph.clone(), low))
+    }
+
     /// Drain only the saved states (not current). Returns them as work items.
     /// Current state remains in place, untouched.
     pub(crate) fn drain_saved_states(&mut self) -> Vec<(ExecutionGraph, RQueue)> {
