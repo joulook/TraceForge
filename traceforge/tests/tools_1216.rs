@@ -143,6 +143,8 @@ struct Run {
 }
 
 /// One CLI run in a child process, with `env` set and the two tool variables otherwise unset.
+/// Its working directory is `dir`, so a file it writes at a relative path lands there (the
+/// task-log default-off test lists `dir`).
 fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
     let out_file = dir.join(format!("cli-{}.txt", NEXT.fetch_add(1, Relaxed)));
     let mut c = Command::new(std::env::current_exe().unwrap());
@@ -153,6 +155,7 @@ fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
         "--test-threads",
         "1",
     ])
+    .current_dir(dir)
     .env(CHILD, args.join("\u{1f}"))
     .env("T1216_OUT", &out_file)
     .env_remove("TRACEFORGE_TASK_LOG")
@@ -324,13 +327,13 @@ fn quiet_hides_task_lines_keeps_summary_and_text() {
             "--threads {threads}: a stop line under --quiet"
         );
         assert!(
-            !quiet.stdout.lines().any(|l| is_split_line(l)),
+            !quiet.stdout.lines().any(is_split_line),
             "--threads {threads}: a split line under --quiet"
         );
         if threads == "4" {
             assert!(has_task_lines(&loud.stdout) && has_stop_line(&loud.stdout));
             assert!(
-                loud.stdout.lines().any(|l| is_split_line(l)),
+                loud.stdout.lines().any(is_split_line),
                 "no split line without --quiet (the split check is vacuous)"
             );
         }
@@ -357,16 +360,48 @@ fn quiet_online_hides_task_lines_keeps_text() {
     };
     assert_eq!(r.code, 0);
     let s = spec.to_str().unwrap();
-    let cases: [&[&str]; 2] = [
-        &["online", "--spec", s, "--threads", "4", "--", "recv"],
-        &["online", "--spec", s, "--budget", "150", "--", "recv"],
+    // (arguments, exit code, verdict line, lookups line): the full run conforms (all 1536
+    // executions found); the budget of 150 stops the run early, a partial verdict.
+    let cases: [(&[&str], i32, &str, &str); 2] = [
+        (
+            &["online", "--spec", s, "--threads", "4", "--", "recv"],
+            0,
+            "verdict:    conforms",
+            "lookups:    1536 (1536 found, 0 signature misses, 0 not found)",
+        ),
+        (
+            &["online", "--spec", s, "--budget", "150", "--", "recv"],
+            3,
+            "verdict:    partial",
+            "lookups:    150 (150 found, 0 signature misses, 0 not found)",
+        ),
     ];
-    for a in cases {
+    for (a, code, verdict, lookups) in cases {
         let loud = run(&d, a, &[]);
         let mut qa = a.to_vec();
         qa.insert(1, "--quiet");
         let quiet = run(&d, &qa, &[]);
-        assert_eq!(loud.code, quiet.code, "{a:?}");
+        for (side, r) in [("loud", &loud), ("quiet", &quiet)] {
+            assert_eq!(r.code, code, "{a:?} {side}: exit code");
+            assert!(
+                r.text.lines().any(|l| l == verdict),
+                "{a:?} {side}: {verdict}"
+            );
+            assert!(
+                r.text.lines().any(|l| l == lookups),
+                "{a:?} {side}: {lookups}"
+            );
+            let block = r
+                .text
+                .split_once("--- measurements\n")
+                .map(|(_, b)| b)
+                .unwrap_or_else(|| panic!("{a:?} {side}: no measurements block"));
+            assert!(
+                block.lines().any(|l| l.starts_with("wall_ms: "))
+                    && block.lines().any(|l| l.starts_with("iterations: ")),
+                "{a:?} {side}: empty measurements block"
+            );
+        }
         assert_eq!(masked(&quiet.text), masked(&loud.text), "{a:?}: CLI text");
         assert!(
             has_task_lines(&loud.stdout) || has_stop_line(&loud.stdout),
@@ -749,7 +784,7 @@ fn num(s: &str) -> u64 {
 }
 
 /// Off by default and no effect when on: the summary bytes and CLI text are those of the run
-/// without it, and without it no file appears beside the summary.
+/// without it, and without it no file appears in the run's working directory (the scratch directory).
 #[test]
 fn task_log_off_by_default_and_no_effect() {
     let d = scratch();
