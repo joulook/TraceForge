@@ -1511,6 +1511,7 @@ where
             }
             let t = Instant::now();
             let s = CompactSummary::at_completion(g, &visible, "specification");
+            super::diag::at_completion(g, &visible, None);
             let mut st = state.borrow_mut();
             let streaming = spill.borrow().is_some();
             // Without `--stream` the lines are rendered at the end,

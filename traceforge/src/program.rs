@@ -275,6 +275,8 @@ struct Opts {
     no_pairing_check: bool,
     /// `--quiet` (export, online): see [`crate::quiet`].
     quiet: bool,
+    /// `--observe`, `--diag-cone`, `--diag-graph` (export): see `conformance::diag`.
+    diag: crate::conformance::diag::DiagOpts,
     budget: Option<u64>,
     args: Vec<String>,
 }
@@ -303,6 +305,7 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
         spec: None,
         no_pairing_check: false,
         quiet: false,
+        diag: Default::default(),
         budget: None,
         args: Vec::new(),
     };
@@ -366,6 +369,19 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
             "--spec" => o.spec = Some(value()?),
             "--no-pairing-check" => o.no_pairing_check = true,
             "--quiet" => o.quiet = true,
+            "--observe" => {
+                o.diag.observe = value()?
+                    .split(',')
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if o.diag.observe.is_empty() {
+                    return Err("--observe needs at least one thread name".to_owned());
+                }
+            }
+            "--diag-cone" => o.diag.cone = true,
+            "--diag-graph" => o.diag.graph = true,
+            "--diag-set" => o.diag.set = true,
             "--budget" => {
                 let b: u64 = value()?.parse().map_err(|_| "--budget needs a number")?;
                 if b == 0 {
@@ -405,6 +421,11 @@ fn check_witness(cmd: &str, o: &Opts) -> Result<(), String> {
     }
     if o.quiet && !matches!(cmd, "export" | "online") {
         return Err("--quiet requires export or online".to_owned());
+    }
+    if o.diag.any() && cmd != "export" {
+        return Err(
+            "--observe, --diag-cone, --diag-graph and --diag-set require export".to_owned(),
+        );
     }
     if o.no_pairing_check && cmd != "online" {
         return Err("--no-pairing-check requires online".to_owned());
@@ -816,6 +837,7 @@ fn run_named_roles(
             if o.quiet {
                 crate::set_quiet();
             }
+            crate::conformance::diag::set(o.diag.clone());
             let f = match side_entry(p, args.get(1), &o.args) {
                 Ok(f) => f,
                 Err(e) => return fail(e),
@@ -911,6 +933,9 @@ fn run_named_roles(
                 )
             };
             drop(quiet_stderr);
+            for line in crate::conformance::diag::report() {
+                eprintln!("{line}");
+            }
             // A refusal before the run (`NotSet`, `Model`) prints no block.
             if !matches!(r, Err(ExportError::NotSet) | Err(ExportError::Model(_))) {
                 *block = measure::of_export(&r, side, started.elapsed().as_millis()).render();
