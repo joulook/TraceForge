@@ -120,7 +120,148 @@ fn progress_now() -> std::time::Duration {
     START.get_or_init(Instant::now).elapsed()
 }
 
+/// `--quiet` (export, online): no per-task, per-execution or unwind line is printed; the final
+/// statistics and the measurements block are unchanged; for stderr see [`quiet_stderr`].
+/// Process-wide, set once before the run.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_quiet() {
+    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The unwind of a dropped execution's coroutine (the generator crate's `Cancel` payload) is
+    // not printed. Installed here, before the run, so it filters every path, including those that
+    // never install the replay hook (`runtime::failure`), which wraps this one when it does.
+    // While `QuietStderr` holds the exploration's stderr, any other panic is written to the
+    // saved descriptor.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let cancel = matches!(
+            info.payload().downcast_ref::<generator::Error>(),
+            Some(generator::Error::Cancel)
+        );
+        if cancel {
+            return;
+        }
+        if !quiet_stderr::write_panic(info) {
+            previous(info);
+        }
+    }));
+}
+
+pub(crate) fn quiet() -> bool {
+    QUIET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `--quiet`: the exploration's stderr goes to /dev/null. The generator crate's cancel (still
+/// used when TraceForge's own cancel of a stopped task falls back to it, and by its `Drop`) swaps
+/// the process-wide panic hook around the unwind (take, a silent hook, unwind, restore), so with
+/// several threads cancelling, a `Cancel` unwind can run under std's default hook, which no hook
+/// of ours can filter; it then writes to /dev/null. Written to the saved stderr: panics that reach
+/// the hook installed by [`set_quiet`], and the parallel driver's report of a panicked task or
+/// scope ([`report`]), which carries the panic's message. Not printed: a panic that runs under
+/// the default hook while another thread cancels (its message is in that report when it ends the
+/// task), and every other line the exploration writes to stderr (progress, the sequential
+/// export's completions line).
+pub(crate) mod quiet_stderr {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    static SAVED: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+    /// Holds fd 2 on /dev/null until dropped (a no-op unless `--quiet`, or off Unix).
+    pub(crate) struct QuietStderr(bool);
+
+    #[cfg(unix)]
+    extern "C" {
+        fn dup2(old: std::os::raw::c_int, new: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+
+    impl QuietStderr {
+        pub(crate) fn begin() -> QuietStderr {
+            #[cfg(unix)]
+            if super::quiet() {
+                use std::os::fd::{AsFd, AsRawFd};
+                let saved = std::io::stderr().as_fd().try_clone_to_owned();
+                let null = std::fs::OpenOptions::new().write(true).open("/dev/null");
+                if let (Ok(saved), Ok(null)) = (saved, null) {
+                    let _ = std::io::stderr().flush();
+                    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved.into());
+                    // SAFETY: both descriptors are open; fd 2 becomes a copy of /dev/null.
+                    if dup2_retry(null.as_raw_fd()) {
+                        return QuietStderr(true);
+                    }
+                    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+            QuietStderr(false)
+        }
+    }
+
+    impl Drop for QuietStderr {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if self.0 {
+                use std::os::fd::AsRawFd;
+                let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+                // `saved` is the stderr copied in `begin`; fd 2 gets it back. It is kept (and
+                // reports still go to it) unless the restore succeeds.
+                if saved.as_ref().is_some_and(|f| dup2_retry(f.as_raw_fd())) {
+                    *saved = None;
+                }
+            }
+        }
+    }
+
+    /// `dup2(old, 2)`, retried while interrupted; true when fd 2 is now a copy of `old`.
+    #[cfg(unix)]
+    fn dup2_retry(old: std::os::raw::c_int) -> bool {
+        loop {
+            // SAFETY: `old` is an open descriptor owned by the caller; only fd 2 is replaced.
+            if unsafe { dup2(old, 2) } == 2 {
+                return true;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
+    /// Writes a line of the run's own failure report: to the saved stderr while `--quiet` holds
+    /// fd 2 on /dev/null, else to stderr.
+    /// A failed write is ignored (no panic: the quiet hook's `write_panic` takes the same lock).
+    pub(crate) fn report(args: std::fmt::Arguments<'_>) {
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = saved.as_mut() {
+            let _ = writeln!(file, "{args}");
+            return;
+        }
+        drop(saved);
+        let _ = writeln!(std::io::stderr(), "{args}");
+    }
+
+    /// Writes a panic as std's default hook would, to the saved stderr; false when there is none.
+    pub(crate) fn write_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(file) = saved.as_mut() else {
+            return false;
+        };
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "Box<dyn Any>".to_owned());
+        let at = info.location().map(|l| l.to_string()).unwrap_or_default();
+        let _ = writeln!(file, "thread '{name}' panicked at {at}:\n{payload}");
+        true
+    }
+}
+
 fn print_progress(text: &str, stderr: bool, flush: bool) {
+    if quiet() {
+        return;
+    }
     let mut last = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
     let now = progress_now();
     let stream = usize::from(stderr);

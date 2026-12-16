@@ -2429,7 +2429,7 @@ impl Must {
 
         if let Some(n) = self.config.max_iterations {
             if n <= num_total {
-                if self.has_pending_work() {
+                if self.has_pending_work() && !crate::quiet() {
                     println!("Stopping exploration because max_iterations was reached.");
                 }
                 return true; // done

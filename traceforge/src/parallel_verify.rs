@@ -260,9 +260,10 @@ where
             format!("{:?}", e)
         };
 
-        eprintln!("\n!!! PANIC in rayon scope !!!");
-        eprintln!("Panic message: {}", panic_msg);
-        eprintln!("Final results will still be printed below.\n");
+        // To the saved stderr under `--quiet` (`quiet_stderr::report`).
+        crate::quiet_stderr::report(format_args!("\n!!! PANIC in rayon scope !!!"));
+        crate::quiet_stderr::report(format_args!("Panic message: {}", panic_msg));
+        crate::quiet_stderr::report(format_args!("Final results will still be printed below.\n"));
     }
 
     // --- Post-exploration: aggregate results ---
@@ -467,7 +468,7 @@ where
     // Record root worker stats
     let root_stats = must.borrow().stats();
     let root_execs = root_stats.execs + root_stats.block;
-    if root_execs > 0 {
+    if root_execs > 0 && !crate::quiet() {
         println!(
             "  root: {} execs, {:.1}s, max_graph_events={}",
             root_execs,
@@ -597,7 +598,7 @@ fn rayon_queue_task<'scope, F>(
             let mut surplus_items = filter_nonempty_work_items(saved);
             hand_out_current(&must, metrics, &mut surplus_items);
 
-            if !surplus_items.is_empty() {
+            if !surplus_items.is_empty() && !crate::quiet() {
                 let total_revisits: usize = surplus_items
                     .iter()
                     .map(|(_, rq)| rq.values().map(|v| v.len()).sum::<usize>())
@@ -631,9 +632,11 @@ fn rayon_queue_task<'scope, F>(
             format!("{:?}", e)
         };
 
-        eprintln!("\n!!! PANIC in rayon task rt{} !!!", task_id);
-        eprintln!("Panic message: {}", panic_msg);
-        eprintln!("This worker will terminate but other workers will continue.\n");
+        crate::quiet_stderr::report(format_args!("\n!!! PANIC in rayon task rt{} !!!", task_id));
+        crate::quiet_stderr::report(format_args!("Panic message: {}", panic_msg));
+        crate::quiet_stderr::report(format_args!(
+            "This worker will terminate but other workers will continue.\n"
+        ));
 
         // Store the first panic so it can be re-raised after cleanup
         let mut guard = first_panic.lock().unwrap();
@@ -653,10 +656,12 @@ fn rayon_queue_task<'scope, F>(
     let total_execs = worker_stats.execs + worker_stats.block;
     if total_execs > 0 || worker_stats.threshold.is_some() {
         let label = format!("rt{}", task_id);
-        println!(
-            "  {}: {} execs, max_graph_events={}",
-            label, total_execs, worker_stats.max_graph_events,
-        );
+        if !crate::quiet() {
+            println!(
+                "  {}: {} execs, max_graph_events={}",
+                label, total_execs, worker_stats.max_graph_events,
+            );
+        }
         results.lock().unwrap().push((label, worker_stats));
     }
     RAYON_CACHED_MUST.with(|cached| {
