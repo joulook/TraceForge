@@ -823,11 +823,18 @@ fn spawn_batched_tasks<'scope, F>(
 /// Not with predetermined named choices: a choice's thread index is assigned when first met and kept in the
 /// task's `frozen_thread_index_map`, while a taker starts from the map frozen after the warmup, so an index
 /// assigned after the warmup could differ in the taker and pick a different predetermined value.
+///
+/// `TRACEFORGE_HANDOUT=old` (for measurement) turns this off: a splitting task hands out only the states its
+/// backward revisits saved, the policy before 2026-12-15. Unset or any other value keeps the policy above.
 fn hand_out_current(
     must: &Rc<RefCell<Must>>,
     metrics: &RayonQueueMetrics,
     items: &mut Vec<QueueWorkItem>,
 ) {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OLD.get_or_init(|| std::env::var("TRACEFORGE_HANDOUT").is_ok_and(|v| v == "old")) {
+        return;
+    }
     if metrics.open.load(Ordering::Relaxed) + items.len() + 1 >= metrics.workers {
         return;
     }
