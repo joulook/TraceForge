@@ -474,6 +474,14 @@ where
                     w.acc.main_asserts += usize::from(in_main);
                 });
                 let s = CompactSummary::at_completion(g, &visible, "specification");
+                super::diag::at_completion(
+                    g,
+                    &visible,
+                    Some(&|s: &CompactSummary, v: &[String]| {
+                        let names = super::interchange::checked_names(v).ok()?;
+                        line_of_graph(g, s, &names, v, &roles, &mut FaultSet::default())
+                    }),
+                );
                 let mut found = FaultSet::default();
                 let line = line_of_graph(g, &s, &names, &visible, &roles, &mut found);
                 shared.fault(found);

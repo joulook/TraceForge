@@ -150,23 +150,25 @@ impl Declared {
     /// thread is being keyed for itself); the panic below reports that
     /// position, as criterion 11 asks.
     pub(crate) fn key(&self, graph: &ExecutionGraph, tid: ThreadId, at: Event) -> ThreadKey {
+        self.try_key(graph, tid).unwrap_or_else(|| {
+            panic!(
+                "conformance: the label at {at} names thread {tid:?}, which no TCreate \
+                 in the graph spawned; the canonical form cannot identify it \
+                 (P4-APPARATUS E4)"
+            )
+        })
+    }
+
+    /// [`Self::key`] without the panic: `None` for a thread with no `TCreate` in the graph. Such
+    /// a thread is reachable only through the public `thread::construct_thread_id`, outside F79's
+    /// assumption that ids flow from spawns; under that assumption the lookup is total, the graph
+    /// being porf-prefix-closed.
+    pub(crate) fn try_key(&self, graph: &ExecutionGraph, tid: ThreadId) -> Option<ThreadKey> {
         match self.by_tid.get(&tid) {
-            Some(n) => ThreadKey::Declared(n.clone()),
-            None => {
-                // A thread with no `TCreate` in the graph has no identity. It is
-                // reachable only through the public `thread::construct_thread_id`,
-                // outside F79's assumption that ids flow from spawns; under that
-                // assumption the lookup is total, the graph being porf-prefix-closed.
-                let tclab = graph.get_thr_opt(&tid).map(|_| graph.get_thread_tclab(tid));
-                let tclab = tclab.unwrap_or_else(|| {
-                    panic!(
-                        "conformance: the label at {at} names thread {tid:?}, which no TCreate \
-                         in the graph spawned; the canonical form cannot identify it \
-                         (P4-APPARATUS E4)"
-                    )
-                });
-                ThreadKey::Origination(tclab.origination_vec())
-            }
+            Some(n) => Some(ThreadKey::Declared(n.clone())),
+            None => graph
+                .get_thr_opt(&tid)
+                .map(|_| ThreadKey::Origination(graph.get_thread_tclab(tid).origination_vec())),
         }
     }
 }
@@ -261,6 +263,61 @@ impl CanonicalGraph {
     /// Build the form. Errors on an ambiguous declared visible name; panics on a
     /// pending value, which means the caller is mid-replay (criteria E3).
     pub(crate) fn of(graph: &ExecutionGraph, visible: &[String]) -> Result<Self, ObsError> {
+        Self::of_within(graph, visible, None)
+    }
+
+    /// Whether [`Self::of_within`] can key every thread the events `within` name (all events for
+    /// `None`): false when a label names a thread no `TCreate` in the graph spawned, where
+    /// `of_within` panics (P4-APPARATUS E4), or when a declared name is ambiguous. The export
+    /// diagnostics count such graphs instead of panicking.
+    pub(crate) fn identifiable(
+        graph: &ExecutionGraph,
+        visible: &[String],
+        within: Option<&crate::vector_clock::VectorClock>,
+    ) -> bool {
+        let Ok(declared) = Declared::of(graph, visible) else {
+            return false;
+        };
+        let ok = |t: ThreadId| declared.try_key(graph, t).is_some();
+        for tid in graph.thread_ids() {
+            if !ok(tid) {
+                return false;
+            }
+            for index in 0..graph.thread_size(tid) as u32 {
+                let e = Event::new(tid, index);
+                if within.is_some_and(|w| !w.contains(e)) {
+                    break;
+                }
+                let named = match graph.label(e) {
+                    LabelEnum::TCreate(l) => Some(l.cid()),
+                    LabelEnum::TJoin(l) => Some(l.cid()),
+                    LabelEnum::SendMsg(l) => l
+                        .loc()
+                        .as_thread_id()
+                        .or_else(|| l.loc().as_event().map(|ev| ev.thread)),
+                    LabelEnum::RecvMsg(l) => l.rf().map(|s| s.thread),
+                    LabelEnum::Block(l) => match l.btype() {
+                        BlockType::Join(t) => Some(*t),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if named.is_some_and(|t| !ok(t)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The form of the events `within` holds (all of them for `None`). `within` must be
+    /// porf-closed, as the porf-past of a set of events is, so every kept receive's source is kept
+    /// (the `--diag-cone` diagnostic).
+    pub(crate) fn of_within(
+        graph: &ExecutionGraph,
+        visible: &[String],
+        within: Option<&crate::vector_clock::VectorClock>,
+    ) -> Result<Self, ObsError> {
         let declared = Declared::of(graph, visible)?;
         let key_of = |tid: ThreadId, at: Event| declared.key(graph, tid, at);
         let pos_of = |e: Event| (key_of(e.thread, e), e.index);
@@ -271,6 +328,9 @@ impl CanonicalGraph {
             let tk = key_of(tid, Event::new(tid, 0));
             for index in 0..graph.thread_size(tid) as u32 {
                 let e = Event::new(tid, index);
+                if within.is_some_and(|w| !w.contains(e)) {
+                    break;
+                }
                 let label = match graph.label(e) {
                     LabelEnum::Begin(_) => CanonLabel::Begin,
                     LabelEnum::End(l) => {

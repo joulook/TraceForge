@@ -271,6 +271,7 @@ pub(crate) mod config;
 pub(crate) mod ctx;
 pub(crate) mod decide;
 pub(crate) mod diagnose;
+pub(crate) mod diag;
 pub(crate) mod flat;
 pub(crate) mod gated;
 pub(crate) mod export_p;

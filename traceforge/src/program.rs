@@ -273,6 +273,10 @@ struct Opts {
     spec: Option<String>,
     /// `online --no-pairing-check`: skip the pairing check before the run.
     no_pairing_check: bool,
+    /// `--quiet` (export, online): see [`crate::quiet`].
+    quiet: bool,
+    /// `--observe`, `--diag-cone`, `--diag-graph` (export): see `conformance::diag`.
+    diag: crate::conformance::diag::DiagOpts,
     budget: Option<u64>,
     args: Vec<String>,
 }
@@ -300,6 +304,8 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
         size: None,
         spec: None,
         no_pairing_check: false,
+        quiet: false,
+        diag: Default::default(),
         budget: None,
         args: Vec::new(),
     };
@@ -362,6 +368,20 @@ fn parse_opts(args: &[String], default_model: ConsType) -> Result<Opts, String> 
             "--size" => o.size = Some(value()?),
             "--spec" => o.spec = Some(value()?),
             "--no-pairing-check" => o.no_pairing_check = true,
+            "--quiet" => o.quiet = true,
+            "--observe" => {
+                o.diag.observe = value()?
+                    .split(',')
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if o.diag.observe.is_empty() {
+                    return Err("--observe needs at least one thread name".to_owned());
+                }
+            }
+            "--diag-cone" => o.diag.cone = true,
+            "--diag-graph" => o.diag.graph = true,
+            "--diag-set" => o.diag.set = true,
             "--budget" => {
                 let b: u64 = value()?.parse().map_err(|_| "--budget needs a number")?;
                 if b == 0 {
@@ -398,6 +418,14 @@ fn check_witness(cmd: &str, o: &Opts) -> Result<(), String> {
     }
     if o.in_memory && (cmd != "export" || o.stream) {
         return Err("--in-memory requires export and not --stream".to_owned());
+    }
+    if o.quiet && !matches!(cmd, "export" | "online") {
+        return Err("--quiet requires export or online".to_owned());
+    }
+    if o.diag.any() && cmd != "export" {
+        return Err(
+            "--observe, --diag-cone, --diag-graph and --diag-set require export".to_owned(),
+        );
     }
     if o.no_pairing_check && cmd != "online" {
         return Err("--no-pairing-check requires online".to_owned());
@@ -806,6 +834,10 @@ fn run_named_roles(
             if let Err(e) = check_witness(cmd, &o) {
                 return fail(e);
             }
+            if o.quiet {
+                crate::set_quiet();
+            }
+            crate::conformance::diag::set(o.diag.clone());
             let f = match side_entry(p, args.get(1), &o.args) {
                 Ok(f) => f,
                 Err(e) => return fail(e),
@@ -866,6 +898,8 @@ fn run_named_roles(
             if let Some(w) = store.as_ref().and_then(|s| s.run.warning.as_ref()) {
                 eprintln!("{w}");
             }
+            // `--quiet`: stderr to /dev/null for the exploration (see `quiet_stderr`).
+            let quiet_stderr = crate::quiet_stderr::QuietStderr::begin();
             let (r, report) = if o.threads > 1 {
                 let r = if o.stream {
                     export_p::export_partitioned_stream(&cc, move || f(), &header, Path::new(&out))
@@ -898,6 +932,10 @@ fn run_named_roles(
                     o.stream || (!o.in_memory && o.graphs.is_none()),
                 )
             };
+            drop(quiet_stderr);
+            for line in crate::conformance::diag::report() {
+                eprintln!("{line}");
+            }
             // A refusal before the run (`NotSet`, `Model`) prints no block.
             if !matches!(r, Err(ExportError::NotSet) | Err(ExportError::Model(_))) {
                 *block = measure::of_export(&r, side, started.elapsed().as_millis()).render();
@@ -1016,6 +1054,7 @@ fn run_named_roles(
                 "--stream",
                 "--in-memory",
                 "--assertions-as-err",
+                "--quiet",
             ];
             if let Some(a) = foreign_option(&args[1..], &valued, &flags) {
                 return fail(format!("online does not take `{a}`"));
@@ -1026,6 +1065,9 @@ fn run_named_roles(
             };
             if let Err(e) = check_witness(cmd, &o) {
                 return fail(e);
+            }
+            if o.quiet {
+                crate::set_quiet();
             }
             let Some(spec) = o.spec.clone() else {
                 return fail("online needs --spec FILE".to_string());
@@ -1118,6 +1160,8 @@ fn run_named_roles(
                 .filter(|_| o.threads == 1)
                 .map(|s| Arc::new(std::sync::Mutex::new(Some(witness_graph::StoreBuilder::new(s.clone(), &visible)))));
             let imp = (p.imp)(&o.args);
+            // `--quiet`: stderr to /dev/null for the exploration (see `quiet_stderr`).
+            let quiet_stderr = crate::quiet_stderr::QuietStderr::begin();
             let r = if o.threads > 1 {
                 online_p::online_partitioned_roles(
                     &config_of(&o),
@@ -1144,6 +1188,7 @@ fn run_named_roles(
                     },
                 )
             };
+            drop(quiet_stderr);
             match r {
                 Ok(r) => {
                     *block = measure::of_online(&r, started.elapsed().as_millis()).render();

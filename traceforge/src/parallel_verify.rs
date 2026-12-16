@@ -147,6 +147,71 @@ type FrozenMap = Option<HashMap<String, HashMap<Vec<u32>, usize>>>;
 /// These are produced by `drain_saved_states()` and distributed to rayon tasks.
 type QueueWorkItem = (ExecutionGraph, BTreeMap<usize, Vec<RevisitEnum>>);
 
+/// Diagnostic, off unless `TRACEFORGE_TASK_LOG=FILE` is set: one line per task event, `MICROS KIND ...`.
+/// `S child items fwd bwd` (a batch spawned; its revisits by kind), `B task` (a task starts), `X task execs kept_fwd
+/// kept_bwd items fwd bwd` (a split: executions since the last split, the current state's revisits kept, the saved
+/// states handed out), `E task execs` (a task ends). The root is task `root`. No effect on the exploration.
+mod task_log {
+    use super::{QueueWorkItem, RevisitEnum};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    type Log = (Instant, Mutex<std::io::BufWriter<std::fs::File>>);
+    static LOG: OnceLock<Option<Log>> = OnceLock::new();
+
+    fn log() -> Option<&'static Log> {
+        LOG.get_or_init(|| {
+            let path = std::env::var_os("TRACEFORGE_TASK_LOG")?;
+            let file = std::fs::File::create(path).ok()?;
+            Some((
+                Instant::now(),
+                Mutex::new(std::io::BufWriter::with_capacity(1 << 20, file)),
+            ))
+        })
+        .as_ref()
+    }
+
+    pub(super) fn on() -> bool {
+        log().is_some()
+    }
+
+    pub(super) fn line(args: std::fmt::Arguments<'_>) {
+        if let Some((t0, w)) = log() {
+            let us = t0.elapsed().as_micros();
+            let mut w = w.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(w, "{us} {args}");
+        }
+    }
+
+    pub(super) fn flush() {
+        if let Some((_, w)) = log() {
+            let _ = w.lock().unwrap_or_else(|e| e.into_inner()).flush();
+        }
+    }
+
+    /// (forward, backward) revisits in one queue.
+    pub(super) fn kinds(rq: &BTreeMap<usize, Vec<RevisitEnum>>) -> (usize, usize) {
+        let (mut f, mut b) = (0, 0);
+        for r in rq.values().flatten() {
+            match r {
+                RevisitEnum::ForwardRevisit(_) => f += 1,
+                RevisitEnum::BackwardRevisit(_) => b += 1,
+            }
+        }
+        (f, b)
+    }
+
+    /// (forward, backward) revisits over work items.
+    pub(super) fn item_kinds(items: &[QueueWorkItem]) -> (usize, usize) {
+        items
+            .iter()
+            .map(|(_, rq)| kinds(rq))
+            .fold((0, 0), |a, k| (a.0 + k.0, a.1 + k.1))
+    }
+}
+
 // =============================================================================
 // Public entry point
 // =============================================================================
@@ -249,6 +314,7 @@ where
     let tasks_spawned = queue_metrics
         .as_ref()
         .map_or(0, |m| m.total_spawned.load(Ordering::Relaxed));
+    task_log::flush();
 
     if let Err(ref e) = scope_result {
         // Extract a human-readable panic message from the payload
@@ -260,9 +326,10 @@ where
             format!("{:?}", e)
         };
 
-        eprintln!("\n!!! PANIC in rayon scope !!!");
-        eprintln!("Panic message: {}", panic_msg);
-        eprintln!("Final results will still be printed below.\n");
+        // To the saved stderr under `--quiet` (`quiet_stderr::report`).
+        crate::quiet_stderr::report(format_args!("\n!!! PANIC in rayon scope !!!"));
+        crate::quiet_stderr::report(format_args!("Panic message: {}", panic_msg));
+        crate::quiet_stderr::report(format_args!("Final results will still be printed below.\n"));
     }
 
     // --- Post-exploration: aggregate results ---
@@ -453,6 +520,16 @@ where
         let saved = must.borrow_mut().drain_saved_states();
         let mut surplus = filter_nonempty_work_items(saved);
         hand_out_current(&must, &metrics, &mut surplus);
+        if task_log::on() {
+            let s = must.borrow().stats();
+            let (kf, kb) = task_log::kinds(must.borrow().current_rqueue());
+            let (hf, hb) = task_log::item_kinds(&surplus);
+            let execs = (s.execs + s.block) as u64 - execs_so_far;
+            task_log::line(format_args!(
+                "X root {execs} {kf} {kb} {} {hf} {hb}",
+                surplus.len()
+            ));
+        }
         spawn_batched_tasks(
             scope, surplus, &conf, &f, &metrics, &results, &first_panic, interval, batch_size,
             &hooks,
@@ -467,7 +544,7 @@ where
     // Record root worker stats
     let root_stats = must.borrow().stats();
     let root_execs = root_stats.execs + root_stats.block;
-    if root_execs > 0 {
+    if root_execs > 0 && !crate::quiet() {
         println!(
             "  root: {} execs, {:.1}s, max_graph_events={}",
             root_execs,
@@ -560,6 +637,7 @@ fn rayon_queue_task<'scope, F>(
         must.borrow_mut().frozen_thread_index_map = Some(map.clone());
     }
 
+    task_log::line(format_args!("B {task_id}"));
     // Load the batch: last item becomes current state, rest become saved states.
     must.borrow_mut().load_state_stack(batch);
     Must::set_current(Some(must.clone()));
@@ -596,8 +674,18 @@ fn rayon_queue_task<'scope, F>(
             let saved = must.borrow_mut().drain_saved_states();
             let mut surplus_items = filter_nonempty_work_items(saved);
             hand_out_current(&must, metrics, &mut surplus_items);
+            if task_log::on() {
+                let s = must.borrow().stats();
+                let (kf, kb) = task_log::kinds(must.borrow().current_rqueue());
+                let (hf, hb) = task_log::item_kinds(&surplus_items);
+                let execs = (s.execs + s.block) as u64 - execs_so_far;
+                task_log::line(format_args!(
+                    "X {task_id} {execs} {kf} {kb} {} {hf} {hb}",
+                    surplus_items.len()
+                ));
+            }
 
-            if !surplus_items.is_empty() {
+            if !surplus_items.is_empty() && !crate::quiet() {
                 let total_revisits: usize = surplus_items
                     .iter()
                     .map(|(_, rq)| rq.values().map(|v| v.len()).sum::<usize>())
@@ -631,9 +719,11 @@ fn rayon_queue_task<'scope, F>(
             format!("{:?}", e)
         };
 
-        eprintln!("\n!!! PANIC in rayon task rt{} !!!", task_id);
-        eprintln!("Panic message: {}", panic_msg);
-        eprintln!("This worker will terminate but other workers will continue.\n");
+        crate::quiet_stderr::report(format_args!("\n!!! PANIC in rayon task rt{} !!!", task_id));
+        crate::quiet_stderr::report(format_args!("Panic message: {}", panic_msg));
+        crate::quiet_stderr::report(format_args!(
+            "This worker will terminate but other workers will continue.\n"
+        ));
 
         // Store the first panic so it can be re-raised after cleanup
         let mut guard = first_panic.lock().unwrap();
@@ -651,12 +741,15 @@ fn rayon_queue_task<'scope, F>(
 
     let worker_stats = must.borrow().stats();
     let total_execs = worker_stats.execs + worker_stats.block;
+    task_log::line(format_args!("E {task_id} {total_execs}"));
     if total_execs > 0 || worker_stats.threshold.is_some() {
         let label = format!("rt{}", task_id);
-        println!(
-            "  {}: {} execs, max_graph_events={}",
-            label, total_execs, worker_stats.max_graph_events,
-        );
+        if !crate::quiet() {
+            println!(
+                "  {}: {} execs, max_graph_events={}",
+                label, total_execs, worker_stats.max_graph_events,
+            );
+        }
         results.lock().unwrap().push((label, worker_stats));
     }
     RAYON_CACHED_MUST.with(|cached| {
@@ -692,6 +785,7 @@ fn spawn_batched_tasks<'scope, F>(
     let mut iter = items.into_iter().peekable();
     while iter.peek().is_some() {
         let batch: Vec<QueueWorkItem> = iter.by_ref().take(batch_size).collect();
+        let batch_kinds = task_log::on().then(|| task_log::item_kinds(&batch));
         let conf = conf.clone();
         let f = f.clone();
         let results = results.clone();
@@ -708,6 +802,9 @@ fn spawn_batched_tasks<'scope, F>(
             return;
         };
         metrics.open.fetch_add(1, Ordering::Relaxed);
+        if let Some((f, b)) = batch_kinds {
+            task_log::line(format_args!("S {child_id} {} {f} {b}", batch.len()));
+        }
 
         scope.spawn(move |s| {
             rayon_queue_task(
@@ -726,11 +823,18 @@ fn spawn_batched_tasks<'scope, F>(
 /// Not with predetermined named choices: a choice's thread index is assigned when first met and kept in the
 /// task's `frozen_thread_index_map`, while a taker starts from the map frozen after the warmup, so an index
 /// assigned after the warmup could differ in the taker and pick a different predetermined value.
+///
+/// `TRACEFORGE_HANDOUT=old` (for measurement) turns this off: a splitting task hands out only the states its
+/// backward revisits saved, the policy before 2026-12-15. Unset or any other value keeps the policy above.
 fn hand_out_current(
     must: &Rc<RefCell<Must>>,
     metrics: &RayonQueueMetrics,
     items: &mut Vec<QueueWorkItem>,
 ) {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OLD.get_or_init(|| std::env::var("TRACEFORGE_HANDOUT").is_ok_and(|v| v == "old")) {
+        return;
+    }
     if metrics.open.load(Ordering::Relaxed) + items.len() + 1 >= metrics.workers {
         return;
     }
