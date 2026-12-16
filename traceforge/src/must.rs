@@ -793,6 +793,11 @@ impl Must {
             .collect()
     }
 
+    /// The current state's revisit queue (the parallel driver's task log reads it).
+    pub(crate) fn current_rqueue(&self) -> &RQueue {
+        &self.current.rqueue
+    }
+
     /// Check if the current state's revisit queue is empty.
     pub(crate) fn current_rqueue_empty(&self) -> bool {
         self.current.rqueue.is_empty()
