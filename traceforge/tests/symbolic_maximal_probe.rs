@@ -99,3 +99,33 @@ fn p2_kept_literal_after_the_deleted_one() {
     want.sort();
     assert_eq!(got, want);
 }
+
+/// Control for P1: the same program without `d`. Consistent graphs:
+/// r in {0, 1} x c in {T, F} = 4. If this passes, P1's loss comes from `d`.
+#[test]
+fn p1_control_without_the_forcing_literal() {
+    let seen: Arc<Mutex<Vec<(u32, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let stats = verify(cfg(), move || {
+        let t2 = thread::spawn(|| {
+            let r: u32 = recv_tagged_msg_block(|_, t| t == Some(1));
+            let x: symbolic::SymExpr = recv_tagged_msg_block(|_, t| t == Some(2));
+            let c = symbolic::eval(x.gt(symbolic::int_val(0)));
+            (r, c)
+        });
+        let t2id = t2.thread().id();
+        send_tagged_msg(t2id, 1, 0u32);
+        let t3 = thread::spawn(move || {
+            send_tagged_msg(t2id, 1, 1u32);
+        });
+        let x = symbolic::fresh_int();
+        send_tagged_msg(t2id, 2, x);
+        let out = t2.join().unwrap();
+        t3.join().unwrap();
+        s2.lock().unwrap().push(out);
+    });
+    let mut got = seen.lock().unwrap().clone();
+    got.sort();
+    println!("P1c execs={} block={} outcomes={:?}", stats.execs, stats.block, got);
+    assert_eq!(got, vec![(0, false), (0, true), (1, false), (1, true)]);
+}
