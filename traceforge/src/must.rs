@@ -1715,7 +1715,10 @@ impl Must {
         }
     }
 
+    // Unused since `is_maximal_constraint` reads `prevF` directly; kept with
+    // the never-called backward check below.
     #[cfg(feature = "symbolic")]
+    #[allow(dead_code)]
     fn symbolic_solver_for_graph(&self, g: &ExecutionGraph) -> SymbolicSolver {
         let mut solver = SymbolicSolver::new();
 
@@ -1742,6 +1745,7 @@ impl Must {
 
     // TODO: This code is never run. Change it in the future.
     #[cfg(feature = "symbolic")]
+    #[allow(dead_code)]
     fn symbolic_backward_revisit_is_sat(&self, rev: &Revisit) -> bool {
         if !self.config.symbolic {
             return true;
