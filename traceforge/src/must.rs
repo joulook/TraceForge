@@ -632,9 +632,38 @@ impl Must {
         #[cfg(test)]
         EXECUTIONS_BEGUN.with(|c| c.set(c.get() + 1));
         let mut must = must.borrow_mut();
-        #[cfg(feature = "symbolic")]
-        must.symbolic_solver.reset();
         must.current.graph.initialize_for_execution();
+        // The path solver starts with the literals of every constraint
+        // evaluation already in the graph (the events this execution will
+        // replay), not only those replayed so far: a fresh constraint is then
+        // decided against all of the graph's literals, as ConDpor's consistency
+        // `Model.sym` requires (`S.sat G.F`, `Condpor/Model.lean`). Rebuilding
+        // the solver only as kept constraints replay let a fresh constraint on
+        // another thread be decided before a kept, contradicting one replayed.
+        // Replay still re-asserts each kept literal; a repeated literal does
+        // not change satisfiability.
+        #[cfg(feature = "symbolic")]
+        {
+            must.symbolic_solver.reset();
+            let literals: Vec<(crate::symbolic::SymExpr, bool)> = must
+                .current
+                .graph
+                .threads
+                .iter()
+                .flat_map(|t| t.labels.iter())
+                .filter_map(|lab| match lab {
+                    LabelEnum::ConstraintEval(c) => Some((c.expr().clone(), c.branch_taken())),
+                    _ => None,
+                })
+                .collect();
+            for (expr, taken) in literals {
+                if taken {
+                    must.symbolic_solver.assert(&expr);
+                } else {
+                    must.symbolic_solver.assert_not(&expr);
+                }
+            }
+        }
         must.telemetry.coverage.new_eid();
 
         // A prune latches for the rest of its execution — that is what keeps
