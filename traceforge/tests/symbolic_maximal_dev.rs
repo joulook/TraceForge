@@ -244,11 +244,13 @@ fn d3_deleted_and_porf_kept_literals_force_jointly() {
 /// Revisits: from (T, F, T) c's F = {a, k} -> x <= 0 unsat -> F ok;
 /// the other two: c = T, sat -> ok. All three accepted; after each, c is
 /// forced by the kept a and k, giving one r = 1 execution each.
-/// A counterexample to "the kept literals are satisfiable and every later
-/// constraint is checked" would show up here as an r = 1 tuple outside the
-/// set, e.g. (1, T, T, T) if c were chosen against a solver that lacks the
-/// kept k (k replayed after c), or a panic "both a constraint and its
-/// negation are unsatisfiable".
+/// Coverage (corrected after review SYM-r1, item 2): here c is causally
+/// after k (k -> w -> r -> c), so in every schedule k replays before c is
+/// re-added; D4 cannot exercise a fresh constraint decided before a kept,
+/// contradicting one replays. It is a consistency regression for this
+/// protected shape only (no independent fresh constraint, no nested revisit
+/// keeping a contradiction, no inbox revisit). R1 and R2 below cover the
+/// independent-thread shape.
 #[test]
 fn d4_kept_literals_after_a_revisit_stay_consistent() {
     let seen: Arc<Mutex<Vec<(u32, bool, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -288,4 +290,109 @@ fn d4_kept_literals_after_a_revisit_stay_consistent() {
         sat_in_range(|x| (x >= 0) == a && (x <= 0) == c && (x >= 1) == k)
     });
     assert_eq!((stats.execs, stats.block), (6, 0));
+}
+
+/// R1 (review SYM-r1, item 1): a fresh constraint on an independent thread
+/// decided before a kept, contradicting constraint replays.
+/// A: r = recv tag 1 (main's 0 or C's 1).
+/// B: x; c = eval(x > 0).   C: x; k = eval(x <= 0); send 1 to A (w).
+/// c and k are complementary: consistent (c, k) in {(T, F), (F, T)};
+/// times r in {0, 1} = 4 tuples (r, c, k).
+/// Under LTR: A reads 0, B takes c = T, C's k is forced F, w revisits r
+/// (c deleted, k kept); then c flips to F, k is forced T, w revisits r again.
+/// Both revisits are accepted (c's prevF = {k}). In each re-execution A waits
+/// for w, so B re-adds c before C replays k. With a path solver holding only
+/// replayed literals, c is free (both outcomes sat): the expected loss of
+/// consistency is (1, T, T) and (1, F, F), 6 runs. With every literal of the
+/// graph seeded, c is forced by k: exactly the 4 tuples.
+#[test]
+fn r1_fresh_constraint_before_kept_contradicting_one_replays() {
+    let seen: Arc<Mutex<Vec<(u32, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let stats = verify(cfg(), move || {
+        let a = thread::spawn(|| {
+            let r: u32 = recv_tagged_msg_block(|_, t| t == Some(1));
+            r
+        });
+        let aid = a.thread().id();
+        let b = thread::spawn(|| {
+            let x: symbolic::SymExpr = recv_tagged_msg_block(|_, t| t == Some(2));
+            symbolic::eval(x.gt(symbolic::int_val(0)))
+        });
+        let c = thread::spawn(move || {
+            let x: symbolic::SymExpr = recv_tagged_msg_block(|_, t| t == Some(2));
+            let k = symbolic::eval(x.le(symbolic::int_val(0)));
+            send_tagged_msg(aid, 1, 1u32);
+            k
+        });
+        send_tagged_msg(aid, 1, 0u32);
+        let x = symbolic::fresh_int();
+        send_tagged_msg(b.thread().id(), 2, x.clone());
+        send_tagged_msg(c.thread().id(), 2, x);
+        let r = a.join().unwrap();
+        let cv = b.join().unwrap();
+        let k = c.join().unwrap();
+        s2.lock().unwrap().push((r, cv, k));
+    });
+    let want = vec![(0, true, false), (0, false, true), (1, true, false), (1, false, true)];
+    check("R1", &seen, stats.execs + stats.block, want, |&(_, c, k)| {
+        sat_in_range(|x| (x > 0) == c && (x <= 0) == k)
+    });
+    assert_eq!((stats.execs, stats.block), (4, 0));
+}
+
+/// R2: as R1, and A then receives r2 = recv tag 3 (main's 0 or D's 1), where
+/// D is an independent thread spawned last. In a re-execution of R1's shape,
+/// A takes r2 after B re-added c and C replayed k, so a later revisit of r2
+/// by D keeps both c and k (stamps before r2): with an unseeded path solver,
+/// a contradicting pair is kept, the graph the never-called backward check
+/// (`symbolic_backward_revisit_is_sat`) would reject.
+/// Consistent: r, r2 in {0, 1} and (c, k) in {(T, F), (F, T)} = 8 tuples
+/// (r, r2, c, k).
+#[test]
+fn r2_later_revisit_keeps_both_contradicting_literals() {
+    let seen: Arc<Mutex<Vec<(u32, u32, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let stats = verify(cfg(), move || {
+        let a = thread::spawn(|| {
+            let r: u32 = recv_tagged_msg_block(|_, t| t == Some(1));
+            let r2: u32 = recv_tagged_msg_block(|_, t| t == Some(3));
+            (r, r2)
+        });
+        let aid = a.thread().id();
+        let b = thread::spawn(|| {
+            let x: symbolic::SymExpr = recv_tagged_msg_block(|_, t| t == Some(2));
+            symbolic::eval(x.gt(symbolic::int_val(0)))
+        });
+        let c = thread::spawn(move || {
+            let x: symbolic::SymExpr = recv_tagged_msg_block(|_, t| t == Some(2));
+            let k = symbolic::eval(x.le(symbolic::int_val(0)));
+            send_tagged_msg(aid, 1, 1u32);
+            k
+        });
+        let d = thread::spawn(move || {
+            send_tagged_msg(aid, 3, 1u32);
+        });
+        send_tagged_msg(aid, 1, 0u32);
+        send_tagged_msg(aid, 3, 0u32);
+        let x = symbolic::fresh_int();
+        send_tagged_msg(b.thread().id(), 2, x.clone());
+        send_tagged_msg(c.thread().id(), 2, x);
+        let (r, r2) = a.join().unwrap();
+        let cv = b.join().unwrap();
+        let k = c.join().unwrap();
+        d.join().unwrap();
+        s2.lock().unwrap().push((r, r2, cv, k));
+    });
+    let mut want = Vec::new();
+    for r in [0u32, 1] {
+        for r2 in [0u32, 1] {
+            want.push((r, r2, true, false));
+            want.push((r, r2, false, true));
+        }
+    }
+    check("R2", &seen, stats.execs + stats.block, want, |&(_, _, c, k)| {
+        sat_in_range(|x| (x > 0) == c && (x <= 0) == k)
+    });
+    assert_eq!((stats.execs, stats.block), (8, 0));
 }
