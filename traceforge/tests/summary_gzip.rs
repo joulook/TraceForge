@@ -428,12 +428,40 @@ fn conf_join(args: &[&str]) -> (String, String, i32) {
     r
 }
 
-/// Output with the directory replaced by `D` and the measurement block (timings, memory) cut.
+/// `first miss: iteration I, T ms` (or `first miss: T ms`) with the running time `T` replaced
+/// by `T`; the line and its iteration stay. Any other line is unchanged.
+fn mask_first_miss_ms(l: &str) -> String {
+    let time = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+    if let Some(r) = l.strip_prefix("first miss: ").and_then(|r| r.strip_suffix(" ms")) {
+        match r.rsplit_once(", ") {
+            Some((it, t)) if time(t) => return format!("first miss: {it}, T ms"),
+            None if time(r) => return "first miss: T ms".to_owned(),
+            _ => {}
+        }
+    }
+    l.to_owned()
+}
+
+#[test]
+fn mask_first_miss_ms_keeps_the_iteration() {
+    let m = mask_first_miss_ms;
+    assert_eq!(m("first miss: iteration 3, 12 ms"), "first miss: iteration 3, T ms");
+    assert_eq!(m("first miss: iteration 3, 13 ms"), m("first miss: iteration 3, 12 ms"));
+    assert_ne!(m("first miss: iteration 4, 12 ms"), m("first miss: iteration 3, 12 ms"));
+    assert_eq!(m("first miss: 7 ms"), "first miss: T ms");
+    for l in ["first miss: iteration 3, x ms", "miss: iteration 3, 12 ms", "verdict: 12 ms"] {
+        assert_eq!(m(l), l);
+    }
+}
+
+/// Output with the directory replaced by `D` and the measurement block (timings, memory) cut;
+/// in the first-miss line only the running time is masked.
 fn masked(s: &str, dir: &Path) -> String {
     let s = s.replace(dir.to_str().unwrap(), "D");
     let s = s.split("--- measurements").next().unwrap().to_owned();
     s.lines()
         .filter(|l| !l.contains("_ms") && !l.contains("rss") && !l.contains("wall"))
+        .map(mask_first_miss_ms)
         .collect::<Vec<_>>()
         .join("\n")
 }
