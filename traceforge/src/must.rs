@@ -632,9 +632,38 @@ impl Must {
         #[cfg(test)]
         EXECUTIONS_BEGUN.with(|c| c.set(c.get() + 1));
         let mut must = must.borrow_mut();
-        #[cfg(feature = "symbolic")]
-        must.symbolic_solver.reset();
         must.current.graph.initialize_for_execution();
+        // The path solver starts with the literals of every constraint
+        // evaluation already in the graph (the events this execution will
+        // replay), not only those replayed so far: a fresh constraint is then
+        // decided against all of the graph's literals, as ConDpor's consistency
+        // `Model.sym` requires (`S.sat G.F`, `Condpor/Model.lean`). Rebuilding
+        // the solver only as kept constraints replay let a fresh constraint on
+        // another thread be decided before a kept, contradicting one replayed.
+        // Replay still re-asserts each kept literal; a repeated literal does
+        // not change satisfiability.
+        #[cfg(feature = "symbolic")]
+        {
+            must.symbolic_solver.reset();
+            let literals: Vec<(crate::symbolic::SymExpr, bool)> = must
+                .current
+                .graph
+                .threads
+                .iter()
+                .flat_map(|t| t.labels.iter())
+                .filter_map(|lab| match lab {
+                    LabelEnum::ConstraintEval(c) => Some((c.expr().clone(), c.branch_taken())),
+                    _ => None,
+                })
+                .collect();
+            for (expr, taken) in literals {
+                if taken {
+                    must.symbolic_solver.assert(&expr);
+                } else {
+                    must.symbolic_solver.assert_not(&expr);
+                }
+            }
+        }
         must.telemetry.coverage.new_eid();
 
         // A prune latches for the rest of its execution — that is what keeps
@@ -1686,7 +1715,10 @@ impl Must {
         }
     }
 
+    // Unused since `is_maximal_constraint` reads `prevF` directly; kept with
+    // the never-called backward check below.
     #[cfg(feature = "symbolic")]
+    #[allow(dead_code)]
     fn symbolic_solver_for_graph(&self, g: &ExecutionGraph) -> SymbolicSolver {
         let mut solver = SymbolicSolver::new();
 
@@ -1713,6 +1745,7 @@ impl Must {
 
     // TODO: This code is never run. Change it in the future.
     #[cfg(feature = "symbolic")]
+    #[allow(dead_code)]
     fn symbolic_backward_revisit_is_sat(&self, rev: &Revisit) -> bool {
         if !self.config.symbolic {
             return true;
@@ -1725,25 +1758,51 @@ impl Must {
         self.symbolic_solver_for_graph(&g).is_sat()
     }
 
+    /// Maximal addition of a constraint evaluation `c` deleted by the revisit
+    /// `rev`: ConDpor's `MaxCons` (`Condpor/Alg.lean`) with the tie-break
+    /// `TieBreak.se` (`Condpor/Solver.lean`). The maximal outcome is
+    /// `pref F φ = sat(F ∪ {φ})`, and `F` is `prevF c w`: the literals of the
+    /// events of `Previous_G(c, w)` other than `c`, i.e. of every event of the
+    /// current graph added before `c` (deleted by `rev` or not) and of every
+    /// event `porf`-before the revisiting send(s).
+    ///
+    /// The literals of the revisit's kept graph alone (the earlier rule) miss
+    /// those of deleted events added before `c`, which can force `c`'s outcome:
+    /// the revisit was then refused and its executions lost.
     #[cfg(feature = "symbolic")]
     fn is_maximal_constraint(&self, c: &ConstraintEval, rev: &Revisit) -> bool {
-        let view = self.current.graph.revisit_view(rev);
-        let mut g = self.current.graph.copy_to_view(&view);
-        g.change_rf_placement(rev.pos, &rev.rev);
+        let g = &self.current.graph;
 
-        let solver = self.symbolic_solver_for_graph(&g);
-
-        let true_sat = solver.sat_with(c.expr());
-        if true_sat {
-            return c.branch_taken();
+        // `w`'s `porf` prefix (`Previous`'s second clause).
+        let mut prefix = VectorClock::new();
+        match &rev.rev {
+            RevisitPlacement::Default(s) => prefix.update(g.send_label(*s).unwrap().porf()),
+            RevisitPlacement::Inbox(sends) => {
+                for &s in sends {
+                    prefix.update(g.send_label(s).unwrap().porf());
+                }
+            }
         }
 
-        let false_sat = solver.sat_with_not(c.expr());
-        if false_sat {
-            return !c.branch_taken();
+        // `prevF c w`: added before `c` (`Previous`'s first clause, `c` itself
+        // excluded), or `porf`-before `w`.
+        let mut solver = SymbolicSolver::new();
+        for lab in g.threads.iter().flat_map(|t| t.labels.iter()) {
+            if let LabelEnum::ConstraintEval(e) = lab {
+                if e.pos() != c.pos() && (e.stamp() < c.stamp() || prefix.contains(e.pos())) {
+                    if e.branch_taken() {
+                        solver.assert(e.expr());
+                    } else {
+                        solver.assert_not(e.expr());
+                    }
+                }
+            }
         }
 
-        false
+        // `TieBreak.se`'s `pref`: the formula if it is satisfiable with `F`,
+        // else its negation. `F` is a subset of the current graph's literals,
+        // which are satisfiable, so `pref` is defined.
+        c.branch_taken() == solver.sat_with(c.expr())
     }
 
     // this checks if the current graph is consistent
