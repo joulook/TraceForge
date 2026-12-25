@@ -529,6 +529,8 @@ struct Ab {
     armed: AtomicBool,
     in_sweep: AtomicBool,
     admitted: AtomicBool,
+    /// A wait below ran out: the order was not forced, the counts mean nothing.
+    late: AtomicBool,
 }
 
 fn wait_for(f: &AtomicBool) -> bool {
@@ -581,8 +583,10 @@ fn serve(k: usize, q: usize) {
 }
 
 /// The implementation: `v` sends `first` always, but `last` on the root's 101st execution and
-/// a task's first. The task waits until the root is in its sweep; the root's sweep holds at
-/// its second spec run until the task has admitted: an abandoned sweep, by a watch re-probe.
+/// a task's first. The task waits until the root's sweep is at its second spec run, so has
+/// tested its first graph; the sweep holds there until the task has admitted: an abandoned
+/// sweep, by a watch re-probe at its second completion. (Released during the first spec run,
+/// the task could admit before the first completion: abandoned there, with no graph tested.)
 fn ab_impl(h: &Arc<Ab>, first: i32, last: i32) {
     let me = std::thread::current().id();
     let is_root = *h.root.get_or_init(|| me) == me;
@@ -595,7 +599,9 @@ fn ab_impl(h: &Arc<Ab>, first: i32, last: i32) {
     } else {
         let k = h.task_runs.fetch_add(1, Ordering::SeqCst) + 1;
         if k == 1 {
-            wait_for(&h.in_sweep);
+            if !wait_for(&h.in_sweep) {
+                h.late.store(true, Ordering::SeqCst);
+            }
         } else if k == 2 {
             h.admitted.store(true, Ordering::SeqCst);
         }
@@ -614,10 +620,11 @@ fn ab_impl(h: &Arc<Ab>, first: i32, last: i32) {
 fn ab_spec(h: &Arc<Ab>) {
     if h.armed.load(Ordering::SeqCst) && h.root.get() == Some(&std::thread::current().id()) {
         let s = h.spec_runs.fetch_add(1, Ordering::SeqCst) + 1;
-        if s == 1 {
+        if s == 2 {
             h.in_sweep.store(true, Ordering::SeqCst);
-        } else if s == 2 {
-            wait_for(&h.admitted);
+            if !wait_for(&h.admitted) {
+                h.late.store(true, Ordering::SeqCst);
+            }
         }
     }
     fan(false);
@@ -662,6 +669,10 @@ fn mk2_abandoned_and_watch() {
         p.exact_hits,
         c.impl_graphs,
         o.report_count
+    );
+    assert!(
+        !h.late.load(Ordering::SeqCst),
+        "conformance: MK: a wait of the fixture ran out"
     );
     assert_eq!(p.sweeps_abandoned, 1, "conformance: MK: an abandoned sweep");
     assert_eq!(p.watch_probes, 1, "conformance: MK: a re-probe");
